@@ -17,9 +17,21 @@ const PIN_ATTEMPT_LIMIT = 5;
 const PIN_LOCK_MS = 15 * 60 * 1000;
 const SACCO_NAME = process.env.SACCO_NAME || "Imara SACCO";
 const mobileMoneyToken = defineSecret("USSD_MOMO_API_TOKEN");
+const webhookSecret = defineSecret("USSD_WEBHOOK_SECRET");
+// Browsers may only call the webhook from a local dev server (the USSD
+// simulator). The USSD gateway itself is a server and is not affected by CORS.
+const LOCAL_ORIGINS = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
+const LOCKED_MESSAGE =
+  "USSD PIN locked for 15 minutes. Please try again later.";
+const NOT_REGISTERED_MESSAGE =
+  "Your phone number is not registered. Please visit your SACCO.";
+const PENDING_LOAN_MESSAGE =
+  "You already have a loan request awaiting approval.";
+const OVERDUE_MESSAGE =
+  "You have an overdue loan. Please clear it before applying.";
 
-function responseText(res, message) {
-  res.status(200).type("text/plain").send(message);
+function responseText(res, message, status = 200) {
+  res.status(status).type("text/plain").send(message);
 }
 
 function end(message) {
@@ -53,43 +65,51 @@ function parseBody(req) {
   return Object.fromEntries(new URLSearchParams(rawBody));
 }
 
-function phoneCandidates(phoneNumber) {
-  const digits = String(phoneNumber || "").replace(/\D/g, "");
-  let subscriber = digits;
-
-  if (subscriber.startsWith("256")) {
-    subscriber = subscriber.slice(3);
-  } else if (subscriber.startsWith("0")) {
-    subscriber = subscriber.slice(1);
+// The USSD gateway (e.g. Africa's Talking) cannot sign its callbacks, so the
+// callback URL registered with it carries a secret: .../ussdWebhook?key=SECRET
+function hasValidKey(req, secret) {
+  const provided = String((req.query && req.query.key) || "");
+  if (!secret || !provided) {
+    return false;
   }
-
-  if (!/^[37]\d{8}$/.test(subscriber)) {
-    return [];
-  }
-
-  return [
-    `+256${subscriber}`,
-    `256${subscriber}`,
-    `0${subscriber}`,
-    subscriber,
-  ];
+  const digest = (value) => crypto.createHash("sha256").update(value).digest();
+  return crypto.timingSafeEqual(digest(provided), digest(secret));
 }
 
-async function findUser(phoneNumber) {
+// Keep in sync with web/src/phone.js (test/phone.test.js checks both).
+function normalizePhone(phoneNumber) {
+  const raw = String(phoneNumber || "").trim();
+  if (!/^\+?[\d\s().-]+$/.test(raw)) {
+    return "";
+  }
+  let digits = raw.replace(/\D/g, "");
+  if (digits.startsWith("00256")) {
+    digits = digits.slice(5);
+  } else if (digits.startsWith("256")) {
+    digits = digits.slice(3);
+  }
+  if (digits.startsWith("0")) {
+    digits = digits.slice(1);
+  }
+  return /^[37]\d{8}$/.test(digits) ? `+256${digits}` : "";
+}
+
+function phoneCandidates(phoneNumber) {
+  const normalized = normalizePhone(phoneNumber);
+  if (!normalized) {
+    return [];
+  }
+  const subscriber = normalized.slice(4);
+  // Older records may have been saved without the +256 form.
+  return [normalized, `256${subscriber}`, `0${subscriber}`, subscriber];
+}
+
+// The member record (kept by the SACCO admin) is the source of truth for the
+// phone number. A mobile-app account is optional for USSD banking.
+async function findAccount(phoneNumber) {
   const candidates = phoneCandidates(phoneNumber);
   if (!candidates.length) {
     return {error: "invalid"};
-  }
-
-  const users = await db.collection("users")
-      .where("phone", "in", candidates)
-      .limit(2)
-      .get();
-  if (users.size > 1) {
-    return {error: "ambiguous"};
-  }
-  if (users.size === 1) {
-    return {userRef: users.docs[0].ref, user: users.docs[0].data()};
   }
 
   const members = await db.collection("members")
@@ -103,17 +123,22 @@ async function findUser(phoneNumber) {
     return {error: "not_found"};
   }
 
-  const linkedUsers = await db.collection("users")
-      .where("memberId", "==", members.docs[0].id)
+  const memberId = members.docs[0].id;
+  const users = await db.collection("users")
+      .where("memberId", "==", memberId)
       .limit(2)
       .get();
-  if (linkedUsers.size > 1) {
-    return {error: "ambiguous"};
-  }
-  if (linkedUsers.empty) {
-    return {error: "not_found"};
-  }
-  return {userRef: linkedUsers.docs[0].ref, user: linkedUsers.docs[0].data()};
+  return {
+    memberId,
+    member: members.docs[0].data(),
+    userId: users.size === 1 ? users.docs[0].id : null,
+    phone: normalizePhone(phoneNumber),
+  };
+}
+
+function pinRef(memberId) {
+  // Server-only collection: firestore.rules denies all client access.
+  return db.collection("ussdPins").doc(memberId);
 }
 
 function asNumber(value) {
@@ -121,50 +146,49 @@ function asNumber(value) {
   return Number.isFinite(number) ? number : 0;
 }
 
-async function getMemberContext(userRef, user) {
-  if (!user.memberId) {
-    throw new Error("Member record is missing");
-  }
-  const memberSnapshot = await db.collection("members")
-      .doc(user.memberId).get();
-  if (!memberSnapshot.exists) {
-    throw new Error("Member record is missing");
-  }
+function isOverdue(loans) {
+  const today = new Date().toISOString().slice(0, 10);
+  return loans.some((loan) => loan.status === "active" &&
+    (loan.schedule || []).some((payment) =>
+      String(payment.dueDate || "") < today &&
+      asNumber(payment.paid) < asNumber(payment.payment)));
+}
 
-  const [deposits, loans, repayments, transactions] = await Promise.all([
-    db.collection("deposits").where("userId", "==", userRef.id).get(),
-    db.collection("loans").where("userId", "==", userRef.id).get(),
-    db.collection("repayments").where("userId", "==", userRef.id).get(),
-    db.collection("transactions").where("userId", "==", userRef.id).get(),
-  ]);
-  const member = memberSnapshot.data();
-  const depositRows = deposits.docs.map((item) => item.data());
-  const loanRows = loans.docs.map((item) => item.data());
-  const repaymentRows = repayments.docs.map((item) => item.data());
-  const transactionRows = transactions.docs.map((item) => item.data());
-  const savings = depositRows
-      .filter((item) => item.status !== "pending" && item.status !== "rejected")
-      .reduce((sum, item) => sum + asNumber(item.amount), 0);
-  const activeLoans = loanRows.filter((item) => item.status === "active");
-  const loanBalance = activeLoans.reduce(
-      (sum, item) => sum + asNumber(
+// One place decides loan eligibility, for the menu and for the final request.
+function summarizeLoans(loanRows, loanLimitValue) {
+  const loanBalance = loanRows
+      .filter((item) => item.status === "active")
+      .reduce((sum, item) => sum + asNumber(
         item.outstandingBalance !== undefined &&
         item.outstandingBalance !== null ?
           item.outstandingBalance : item.amount), 0);
-  const loanLimitValue = member.loanLimit !== undefined &&
-    member.loanLimit !== null ? member.loanLimit : user.loanLimit;
   const loanLimit = asNumber(loanLimitValue);
-
   return {
-    member,
-    deposits: depositRows,
-    loans: loanRows,
-    repayments: repaymentRows,
-    transactions: transactionRows,
-    savings,
     loanBalance,
     loanLimit,
     availableLoanLimit: Math.max(0, loanLimit - loanBalance),
+    hasPendingLoan: loanRows.some((item) => item.status === "pending"),
+    overdue: isOverdue(loanRows),
+  };
+}
+
+async function getMemberContext(account) {
+  const [deposits, loans, repayments, transactions] = await Promise.all(
+      ["deposits", "loans", "repayments", "transactions"].map((name) =>
+        db.collection(name).where("memberId", "==", account.memberId).get()));
+  const depositRows = deposits.docs.map((item) => item.data());
+  const loanRows = loans.docs.map((item) => item.data());
+  const savings = depositRows
+      .filter((item) => item.status !== "pending" && item.status !== "rejected")
+      .reduce((sum, item) => sum + asNumber(item.amount), 0);
+
+  return {
+    deposits: depositRows,
+    loans: loanRows,
+    repayments: repayments.docs.map((item) => item.data()),
+    transactions: transactions.docs.map((item) => item.data()),
+    savings,
+    ...summarizeLoans(loanRows, account.member.loanLimit),
   };
 }
 
@@ -204,65 +228,65 @@ function timestampMillis(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-async function verifyPin(userRef, pin) {
+// Checks the PIN and, only when it matches, writes fieldsOnSuccess in the
+// same transaction (used to change the PIN atomically).
+async function verifyPin(memberId, pin, fieldsOnSuccess = {}) {
+  const ref = pinRef(memberId);
   let result = "incorrect";
   await db.runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(userRef);
+    result = "incorrect";
+    const snapshot = await transaction.get(ref);
     if (!snapshot.exists) {
-      result = "incorrect";
       return;
     }
 
     const current = snapshot.data();
-    const lockedUntil = timestampMillis(current.pinLockedUntil);
-    if (lockedUntil > Date.now()) {
+    if (timestampMillis(current.lockedUntil) > Date.now()) {
       result = "locked";
       return;
     }
 
-    const valid = await matchesPin(pin, current.pinHash);
-    if (valid) {
-      transaction.set(userRef, {
-        pinFailedAttempts: 0,
-        pinLockedUntil: admin.firestore.FieldValue.delete(),
+    if (await matchesPin(pin, current.pinHash)) {
+      transaction.set(ref, {
+        failedAttempts: 0,
+        lockedUntil: admin.firestore.FieldValue.delete(),
+        ...fieldsOnSuccess,
       }, {merge: true});
       result = "valid";
       return;
     }
 
-    const attempts = asNumber(current.pinFailedAttempts) + 1;
-    const update = {pinFailedAttempts: attempts};
+    const attempts = asNumber(current.failedAttempts) + 1;
+    const update = {failedAttempts: attempts};
     if (attempts >= PIN_ATTEMPT_LIMIT) {
-      update.pinLockedUntil = admin.firestore.Timestamp.fromMillis(
+      update.lockedUntil = admin.firestore.Timestamp.fromMillis(
           Date.now() + PIN_LOCK_MS);
-      update.pinFailedAttempts = 0;
+      update.failedAttempts = 0;
       result = "locked";
     }
-    transaction.set(userRef, update, {merge: true});
+    transaction.set(ref, update, {merge: true});
   });
   return result;
+}
+
+function pinFailure(verified) {
+  return end(verified === "locked" ?
+    LOCKED_MESSAGE : "Incorrect PIN. Please dial again.");
 }
 
 function menu(name) {
   return continueSession(
       `Welcome to ${SACCO_NAME}, ${name}\n` +
-      "1. Check Savings & Loan Balance\n" +
-      "2. Deposit via Mobile Money\n" +
-      "3. Apply for Quick Loan\n" +
-      "4. Mini Statement (Last 3 Transactions)\n" +
-      "5. Change USSD PIN");
+      "1. Balances\n" +
+      "2. Deposit (Mobile Money)\n" +
+      "3. Quick Loan\n" +
+      "4. Mini Statement\n" +
+      "5. Change PIN");
 }
 
-function firstName(user) {
-  return String(user.name || "Member").trim().split(/\s+/)[0] || "Member";
-}
-
-function isOverdue(loans) {
-  const today = new Date().toISOString().slice(0, 10);
-  return loans.some((loan) => loan.status === "active" &&
-    (loan.schedule || []).some((payment) =>
-      String(payment.dueDate || "") < today &&
-      asNumber(payment.paid) < asNumber(payment.payment)));
+function firstName(member) {
+  const name = String(member.name || "Member").trim().split(/\s+/)[0];
+  return (name || "Member").slice(0, 15);
 }
 
 function dateLabel(value) {
@@ -338,7 +362,7 @@ async function initiateMobileMoneyCollection({
   phoneNumber,
   amount,
   reference,
-  member,
+  account,
 }) {
   const apiUrl = process.env.USSD_MOMO_API_URL;
   const apiToken = mobileMoneyToken.value();
@@ -369,8 +393,8 @@ async function initiateMobileMoneyCollection({
       currency: "UGX",
       reference,
       metadata: {
-        memberId: member.memberId,
-        memberNo: member.memberNo,
+        memberId: account.memberId,
+        memberNo: account.member.memberNo || "",
         source: "USSD",
       },
     }),
@@ -384,32 +408,27 @@ async function initiateMobileMoneyCollection({
   };
 }
 
-async function createDeposit({
-  sessionId,
-  phoneNumber,
-  amount,
-  userRef,
-  user,
-}) {
-  const depositId = sessionDocumentId(sessionId, phoneNumber);
+async function createDeposit({sessionId, account, amount}) {
+  const depositId = sessionDocumentId(sessionId, account.phone);
   const depositRef = db.collection("deposits").doc(depositId);
   const reference = `USSD-${depositId.slice(5, 17).toUpperCase()}`;
   let created = false;
 
   await db.runTransaction(async (transaction) => {
+    created = false;
     const snapshot = await transaction.get(depositRef);
     if (snapshot.exists) {
       return;
     }
     transaction.create(depositRef, {
-      userId: userRef.id,
-      memberId: user.memberId,
-      memberName: user.name || "",
-      memberNo: user.memberNo || "",
+      userId: account.userId,
+      memberId: account.memberId,
+      memberName: account.member.name || "",
+      memberNo: account.member.memberNo || "",
       amount,
       method: "Mobile Money",
       reference,
-      phone: phoneNumber,
+      phone: account.phone,
       receivedAt: admin.firestore.FieldValue.serverTimestamp(),
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
       createdBy: "USSD",
@@ -431,14 +450,14 @@ async function createDeposit({
 
   try {
     const result = await initiateMobileMoneyCollection({
-      phoneNumber,
+      phoneNumber: account.phone,
       amount,
       reference,
-      member: user,
+      account,
     });
     await depositRef.update({
       paymentStatus: "prompt_sent",
-      paymentRequestId: String(result.requestId || result.transactionId || ""),
+      paymentRequestId: String(result.requestId || ""),
       paymentPromptSentAt: admin.firestore.FieldValue.serverTimestamp(),
     });
     return end(
@@ -459,31 +478,94 @@ async function createDeposit({
   }
 }
 
-async function saveFirstPin(userRef, pin) {
+// Eligibility is re-checked inside the transaction that creates the loan, and
+// the member's PIN document is written as a lock, so two sessions at the same
+// time cannot both get a request in.
+async function createLoanRequest({sessionId, account, amount, termMonths}) {
+  const loanRef = db.collection("loans")
+      .doc(sessionDocumentId(sessionId, account.phone));
+  const memberRef = db.collection("members").doc(account.memberId);
+  const loansQuery = db.collection("loans")
+      .where("memberId", "==", account.memberId);
+  const lockRef = pinRef(account.memberId);
+  let outcome = "";
+
+  await db.runTransaction(async (transaction) => {
+    const existing = await transaction.get(loanRef);
+    if (existing.exists) {
+      outcome = "duplicate";
+      return;
+    }
+    await transaction.get(lockRef);
+    const member = await transaction.get(memberRef);
+    const loans = await transaction.get(loansQuery);
+    const summary = summarizeLoans(
+        loans.docs.map((item) => item.data()),
+        member.exists ? member.data().loanLimit : 0);
+    if (summary.hasPendingLoan) {
+      outcome = "pending";
+      return;
+    }
+    if (summary.overdue) {
+      outcome = "overdue";
+      return;
+    }
+    if (amount > summary.availableLoanLimit) {
+      outcome = "limit";
+      return;
+    }
+
+    transaction.create(loanRef, {
+      userId: account.userId,
+      memberId: account.memberId,
+      memberName: account.member.name || "",
+      memberNo: account.member.memberNo || "",
+      amount,
+      annualRate: Number(process.env.USSD_LOAN_ANNUAL_RATE || 12),
+      termMonths,
+      purpose: "Quick loan request via USSD",
+      guarantorName: "",
+      guarantorPhone: "",
+      status: "pending",
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdBy: "USSD",
+      source: "USSD",
+    });
+    transaction.set(lockRef, {
+      lastLoanRequestAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, {merge: true});
+    outcome = "created";
+  });
+
+  return {
+    created: end(
+        `Your loan request of UGX ${amount} has been received ` +
+        "for approval. You will receive an SMS/WhatsApp shortly."),
+    duplicate: end("Your loan request was already received for approval."),
+    pending: end(PENDING_LOAN_MESSAGE),
+    overdue: end(OVERDUE_MESSAGE),
+    limit: end("Amount exceeds your eligible limit. Please dial again."),
+  }[outcome];
+}
+
+async function saveFirstPin(memberId, pin) {
+  const ref = pinRef(memberId);
   const pinHash = await createPinHash(pin);
   let saved = false;
   await db.runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(userRef);
-    if (!snapshot.exists || snapshot.data().pinHash) {
+    saved = false;
+    const snapshot = await transaction.get(ref);
+    if (snapshot.exists && snapshot.data().pinHash) {
       return;
     }
-    transaction.set(userRef, {
+    transaction.set(ref, {
       pinHash,
-      pinFailedAttempts: 0,
-      pinLockedUntil: admin.firestore.FieldValue.delete(),
+      failedAttempts: 0,
+      lockedUntil: admin.firestore.FieldValue.delete(),
     }, {merge: true});
     saved = true;
   });
   return saved;
-}
-
-async function changePin(userRef, pin) {
-  const pinHash = await createPinHash(pin);
-  await userRef.set({
-    pinHash,
-    pinFailedAttempts: 0,
-    pinLockedUntil: admin.firestore.FieldValue.delete(),
-  }, {merge: true});
 }
 
 async function handleSession({sessionId, phoneNumber, text}) {
@@ -491,30 +573,23 @@ async function handleSession({sessionId, phoneNumber, text}) {
     return end("Invalid request. Please try again.");
   }
 
-  const lookup = await findUser(phoneNumber);
-  if (lookup.error === "invalid") {
+  const account = await findAccount(phoneNumber);
+  if (account.error === "invalid") {
     return end("Invalid phone number. Please contact your SACCO.");
   }
-  if (lookup.error === "ambiguous") {
+  if (account.error === "ambiguous") {
     return end(
         "We could not identify your account. " +
         "Please contact your SACCO.");
   }
-  if (lookup.error) {
-    return end(
-        "Your phone number is not registered. Visit your SACCO or " +
-        "register using the mobile app.");
+  if (account.error) {
+    return end(NOT_REGISTERED_MESSAGE);
   }
 
-  const {userRef, user} = lookup;
-  if (!user.memberId) {
-    return end(
-        "Your phone number is not registered. Visit your SACCO or " +
-        "register using the mobile app.");
-  }
-
+  const {memberId} = account;
   const inputs = text ? text.split("*") : [];
-  if (!user.pinHash) {
+  const pinSnapshot = await pinRef(memberId).get();
+  if (!pinSnapshot.exists || !pinSnapshot.data().pinHash) {
     if (inputs.length === 0) {
       return continueSession(
           `${SACCO_NAME}: First-Time PIN Setup\nEnter a new 4-digit USSD PIN:`);
@@ -527,7 +602,7 @@ async function handleSession({sessionId, phoneNumber, text}) {
       if (inputs[0] !== inputs[1]) {
         return end("PINs did not match. Dial again to set up your USSD PIN.");
       }
-      const saved = await saveFirstPin(userRef, inputs[0]);
+      const saved = await saveFirstPin(memberId, inputs[0]);
       return saved ?
         end("Your USSD PIN is set. Dial again to use SACCO USSD banking.") :
         end("PIN setup could not be completed. Please dial again.");
@@ -536,7 +611,7 @@ async function handleSession({sessionId, phoneNumber, text}) {
   }
 
   if (inputs.length === 0) {
-    return menu(firstName(user));
+    return menu(firstName(account.member));
   }
 
   const option = inputs[0];
@@ -547,13 +622,11 @@ async function handleSession({sessionId, phoneNumber, text}) {
     if (inputs.length !== 2 || !pinIsValid(inputs[1])) {
       return end("Invalid PIN. Please dial again.");
     }
-    const verified = await verifyPin(userRef, inputs[1]);
+    const verified = await verifyPin(memberId, inputs[1]);
     if (verified !== "valid") {
-      return end(verified === "locked" ?
-        "USSD PIN locked for 15 minutes. Please try again later." :
-        "Incorrect PIN. Please dial again.");
+      return pinFailure(verified);
     }
-    const context = await getMemberContext(userRef, user);
+    const context = await getMemberContext(account);
     return end(
         `Savings: UGX ${Math.round(context.savings)}. ` +
         `Active Loan: UGX ${Math.round(context.loanBalance)}. ` +
@@ -564,12 +637,13 @@ async function handleSession({sessionId, phoneNumber, text}) {
     if (inputs.length === 1) {
       return continueSession("Enter deposit amount in UGX:");
     }
+    const amount = Number(inputs[1]);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      return end("Enter a valid whole-number amount and dial again.");
+    }
     if (inputs.length === 2) {
-      const amount = Number(inputs[1]);
-      return Number.isSafeInteger(amount) && amount > 0 ?
-        continueSession(
-            `Deposit UGX ${amount} via Mobile Money?\n1. Confirm\n2. Cancel`) :
-        end("Enter a valid whole-number amount and dial again.");
+      return continueSession(
+          `Deposit UGX ${amount} via Mobile Money?\n1. Confirm\n2. Cancel`);
     }
     if (inputs.length === 3 && /^[12]$/.test(inputs[2])) {
       return inputs[2] === "2" ?
@@ -580,47 +654,36 @@ async function handleSession({sessionId, phoneNumber, text}) {
         !pinIsValid(inputs[3])) {
       return end("Invalid selection. Please dial again.");
     }
-    const verified = await verifyPin(userRef, inputs[3]);
+    const verified = await verifyPin(memberId, inputs[3]);
     if (verified !== "valid") {
-      return end(verified === "locked" ?
-        "USSD PIN locked for 15 minutes. Please try again later." :
-        "Incorrect PIN. Please dial again.");
+      return pinFailure(verified);
     }
-    const amount = Number(inputs[1]);
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
-      return end("Invalid deposit amount. Please dial again.");
-    }
-    return createDeposit({
-      sessionId,
-      phoneNumber,
-      amount,
-      userRef,
-      user,
-    });
+    return createDeposit({sessionId, account, amount});
   }
 
   if (option === "3") {
-    if (inputs.length === 1) {
-      const context = await getMemberContext(userRef, user);
+    if (inputs.length <= 2) {
+      const context = await getMemberContext(account);
+      if (context.hasPendingLoan) {
+        return end(PENDING_LOAN_MESSAGE);
+      }
+      if (context.overdue) {
+        return end(OVERDUE_MESSAGE);
+      }
       if (context.availableLoanLimit <= 0) {
         return end("You are not currently eligible for a quick loan.");
       }
-      if (isOverdue(context.loans)) {
-        return end(
-            "You have an overdue loan. Please clear it before applying.");
+      if (inputs.length === 1) {
+        return continueSession(
+            `Available loan limit: UGX ` +
+            `${Math.floor(context.availableLoanLimit)}.\n` +
+            "Enter requested loan amount in UGX:");
       }
-      return continueSession(
-          `Available loan limit: UGX ` +
-          `${Math.floor(context.availableLoanLimit)}.\n` +
-          "Enter requested loan amount in UGX:");
-    }
-    if (inputs.length === 2) {
       const amount = Number(inputs[1]);
       if (!Number.isSafeInteger(amount) || amount <= 0) {
         return end("Enter a valid whole-number amount and dial again.");
       }
-      const context = await getMemberContext(userRef, user);
-      if (amount > context.availableLoanLimit || isOverdue(context.loans)) {
+      if (amount > context.availableLoanLimit) {
         return end("Amount exceeds your eligible limit. Please dial again.");
       }
       return continueSession(
@@ -630,58 +693,22 @@ async function handleSession({sessionId, phoneNumber, text}) {
     if (inputs.length === 3 && /^[123]$/.test(inputs[2])) {
       return continueSession("Enter your 4-digit USSD PIN to confirm:");
     }
+    const amount = Number(inputs[1]);
     if (inputs.length !== 4 || !/^[123]$/.test(inputs[2]) ||
-        !pinIsValid(inputs[3])) {
+        !pinIsValid(inputs[3]) || !Number.isSafeInteger(amount) ||
+        amount <= 0) {
       return end("Invalid loan request. Please dial again.");
     }
-
-    const amount = Number(inputs[1]);
-    const context = await getMemberContext(userRef, user);
-    if (!Number.isSafeInteger(amount) || amount <= 0 ||
-        amount > context.availableLoanLimit || isOverdue(context.loans)) {
-      return end(
-          "You are not eligible for this loan amount. Please dial again.");
-    }
-    const verified = await verifyPin(userRef, inputs[3]);
+    const verified = await verifyPin(memberId, inputs[3]);
     if (verified !== "valid") {
-      return end(verified === "locked" ?
-        "USSD PIN locked for 15 minutes. Please try again later." :
-        "Incorrect PIN. Please dial again.");
+      return pinFailure(verified);
     }
-
-    const termMonths = {"1": 1, "2": 3, "3": 6}[inputs[2]];
-    const loanRef = db.collection("loans")
-        .doc(sessionDocumentId(sessionId, phoneNumber));
-    let created = false;
-    await db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(loanRef);
-      if (snapshot.exists) {
-        return;
-      }
-      transaction.create(loanRef, {
-        userId: userRef.id,
-        memberId: user.memberId,
-        memberName: user.name || "",
-        memberNo: user.memberNo || "",
-        amount,
-        annualRate: Number(process.env.USSD_LOAN_ANNUAL_RATE || 12),
-        termMonths,
-        purpose: "Quick loan request via USSD",
-        guarantorName: "",
-        guarantorPhone: "",
-        status: "pending",
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        createdBy: "USSD",
-        source: "USSD",
-      });
-      created = true;
+    return createLoanRequest({
+      sessionId,
+      account,
+      amount,
+      termMonths: {"1": 1, "2": 3, "3": 6}[inputs[2]],
     });
-    return created ?
-      end(
-          `Your loan request of UGX ${amount} has been received ` +
-          "for approval. " +
-          "You will receive an SMS/WhatsApp shortly.") :
-      end("Your loan request was already received for approval.");
   }
 
   if (option === "4") {
@@ -691,13 +718,11 @@ async function handleSession({sessionId, phoneNumber, text}) {
     if (inputs.length !== 2 || !pinIsValid(inputs[1])) {
       return end("Invalid PIN. Please dial again.");
     }
-    const verified = await verifyPin(userRef, inputs[1]);
+    const verified = await verifyPin(memberId, inputs[1]);
     if (verified !== "valid") {
-      return end(verified === "locked" ?
-        "USSD PIN locked for 15 minutes. Please try again later." :
-        "Incorrect PIN. Please dial again.");
+      return pinFailure(verified);
     }
-    const context = await getMemberContext(userRef, user);
+    const context = await getMemberContext(account);
     return end(`Mini Statement\n${formatStatement(buildStatement(context))}`);
   }
 
@@ -705,39 +730,47 @@ async function handleSession({sessionId, phoneNumber, text}) {
     if (inputs.length === 1) {
       return continueSession("Enter your current 4-digit USSD PIN:");
     }
-    if (inputs.length === 2 && pinIsValid(inputs[1])) {
-      const verified = await verifyPin(userRef, inputs[1]);
-      if (verified !== "valid") {
-        return end(verified === "locked" ?
-          "USSD PIN locked for 15 minutes. Please try again later." :
-          "Incorrect PIN. Please dial again.");
-      }
-      return continueSession("Enter your new 4-digit USSD PIN:");
+    if (!inputs.slice(1).every(pinIsValid) || inputs.length > 4) {
+      return end("Invalid PIN. Please dial again.");
     }
-    if (inputs.length === 3 && pinIsValid(inputs[1]) &&
-        pinIsValid(inputs[2])) {
+    if (inputs.length === 2) {
+      const verified = await verifyPin(memberId, inputs[1]);
+      return verified === "valid" ?
+        continueSession("Enter your new 4-digit USSD PIN:") :
+        pinFailure(verified);
+    }
+    if (inputs.length === 3) {
       return continueSession("Confirm your new 4-digit USSD PIN:");
     }
-    if (inputs.length === 4 && pinIsValid(inputs[1]) &&
-        pinIsValid(inputs[2]) && pinIsValid(inputs[3])) {
-      if (inputs[2] !== inputs[3]) {
-        return end("PINs did not match. Please dial again to change your PIN.");
-      }
-      await changePin(userRef, inputs[2]);
-      return end("Your USSD PIN has been updated successfully.");
+    if (inputs[2] !== inputs[3]) {
+      return end("PINs did not match. Please dial again to change your PIN.");
     }
-    return end("Invalid PIN. Please dial again.");
+    // Each request carries the whole session, so the current PIN must be
+    // checked again here, in the same transaction that saves the new one.
+    const pinHash = await createPinHash(inputs[2]);
+    const verified = await verifyPin(memberId, inputs[1], {pinHash});
+    return verified === "valid" ?
+      end("Your USSD PIN has been updated successfully.") :
+      pinFailure(verified);
   }
 
   return end("Invalid menu selection. Please dial again.");
 }
 
 exports.ussdWebhook = onRequest(
-    {cors: true, maxInstances: 10, secrets: [mobileMoneyToken]},
+    {
+      cors: LOCAL_ORIGINS,
+      maxInstances: 10,
+      secrets: [mobileMoneyToken, webhookSecret],
+    },
     async (req, res) => {
       if (req.method !== "POST") {
         res.set("Allow", "POST");
-        return responseText(res, end("POST requests only."));
+        return responseText(res, end("POST requests only."), 405);
+      }
+      if (!hasValidKey(req, webhookSecret.value())) {
+        logger.warn("USSD request rejected: missing or wrong key");
+        return responseText(res, end("Unauthorized."), 403);
       }
 
       try {
@@ -748,7 +781,6 @@ exports.ussdWebhook = onRequest(
         }
         const result = await handleSession({
           sessionId: String(body.sessionId || ""),
-          serviceCode: String(body.serviceCode || ""),
           phoneNumber: String(body.phoneNumber || ""),
           text,
         });
@@ -759,3 +791,7 @@ exports.ussdWebhook = onRequest(
             res, end("We could not process your request. Please try again."));
       }
     });
+
+// Exported for tests only; index.js deploys ussdWebhook alone.
+exports.normalizePhone = normalizePhone;
+exports.LOCAL_ORIGINS = LOCAL_ORIGINS;

@@ -16,6 +16,7 @@ import {
   serverTimestamp,
 } from 'firebase/firestore'
 import { auth, db } from './firebase'
+import { normalizePhone } from './phone'
 import './App.css'
 
 const money = (amount = 0) =>
@@ -191,7 +192,7 @@ function MemberDialog({ onClose, onSave, busy }) {
       <form className="modal-form" onSubmit={submit}>
         <Field label="Full name"><input value={form.name} onChange={change('name')} required maxLength={100} placeholder="e.g. Amina Nansubuga" /></Field>
         <Field label="Member number"><input value={form.memberNo} onChange={change('memberNo')} required maxLength={32} placeholder="e.g. IM-00124" /></Field>
-        <Field label="Mobile number"><input type="tel" value={form.phone} onChange={change('phone')} required maxLength={24} placeholder="+256 7XX XXX XXX" /></Field>
+        <Field label="Mobile number"><input type="tel" value={form.phone} onChange={change('phone')} required maxLength={24} placeholder="e.g. 0712 345 678" /></Field>
         <Field label="Member email (used for mobile activation)"><input type="email" value={form.email} onChange={change('email')} required maxLength={150} placeholder="member@example.com" /></Field>
         <Field label="Available loan limit (UGX)"><input type="number" min="0" step="1" value={form.loanLimit} onChange={change('loanLimit')} required /></Field>
         <Field label="KYC status"><select value={form.kycStatus} onChange={change('kycStatus')}><option value="pending">Pending verification</option><option value="verified">Verified</option></select></Field>
@@ -392,7 +393,13 @@ function App() {
       if (members.some((item) => item.email?.toLowerCase() === form.email.toLowerCase())) {
         throw new Error('That email address is already linked to a member.')
       }
-      await addDoc(collection(db, 'members'), { ...form, createdAt: serverTimestamp(), createdBy: user.uid })
+      // Saved as +2567XXXXXXXX so USSD can find the member by the number they dial from.
+      const phone = normalizePhone(form.phone)
+      if (!phone) throw new Error('Enter a valid Ugandan phone number, e.g. 0712 345 678.')
+      if (members.some((item) => normalizePhone(item.phone) === phone)) {
+        throw new Error('That phone number is already linked to a member.')
+      }
+      await addDoc(collection(db, 'members'), { ...form, phone, createdAt: serverTimestamp(), createdBy: user.uid })
       finishAction('Member registered. They can now activate their mobile account with this email and member number.')
     } catch (error) { showError(error) }
   }
@@ -614,6 +621,7 @@ function App() {
       await runTransaction(db, async (transaction) => {
         const snapshot = await transaction.get(depositRef)
         if (!snapshot.exists() || snapshot.data().status !== 'pending') throw new Error('This deposit is no longer pending.')
+        if (snapshot.data().paymentStatus === 'failed') throw new Error('The Mobile Money prompt for this deposit failed, so no payment was collected.')
         transaction.update(depositRef, { status: 'confirmed', verifiedAt: serverTimestamp(), verifiedBy: user.uid })
       })
       setToast('Deposit confirmed and added to savings.')
@@ -790,7 +798,7 @@ function DepositTable({ items, compact = false, onConfirm }) {
   return (
     <div className="table-wrap">
       <table><thead><tr><th>Member</th><th>Date</th><th>Channel</th>{onConfirm && <th>Status</th>}<th className="align-right">Amount</th>{onConfirm && <th className="align-right">Action</th>}</tr></thead>
-        <tbody>{items.map((item) => <tr key={item.id}><td><div className="table-member"><div className="avatar avatar-tiny">{item.memberName?.slice(0, 1) || 'M'}</div><div><strong>{item.memberName || 'Member'}</strong><span>{item.memberNo || '—'}</span></div></div></td><td>{formatDate(item.receivedAt || item.createdAt, compact ? { day: 'numeric', month: 'short' } : { dateStyle: 'medium' })}</td><td><span className={`channel-pill ${item.method === 'Mobile Money' ? 'channel-mobile' : item.method === 'Till' ? 'channel-till' : ''}`}>{item.method || 'Other'}</span></td>{onConfirm && <td><span className={`status-pill status-${item.status === 'pending' ? 'pending' : 'active'}`}>{item.status === 'pending' ? 'Pending' : 'Confirmed'}</span></td>}<td className="align-right amount-cell">{money(item.amount)}</td>{onConfirm && <td className="align-right">{item.status === 'pending' ? <button className="button button-approve" onClick={() => onConfirm(item)}>Confirm</button> : '—'}</td>}</tr>)}</tbody>
+        <tbody>{items.map((item) => <tr key={item.id}><td><div className="table-member"><div className="avatar avatar-tiny">{item.memberName?.slice(0, 1) || 'M'}</div><div><strong>{item.memberName || 'Member'}</strong><span>{item.memberNo || '—'}</span></div></div></td><td>{formatDate(item.receivedAt || item.createdAt, compact ? { day: 'numeric', month: 'short' } : { dateStyle: 'medium' })}</td><td><span className={`channel-pill ${item.method === 'Mobile Money' ? 'channel-mobile' : item.method === 'Till' ? 'channel-till' : ''}`}>{item.method || 'Other'}</span></td>{onConfirm && <td><DepositStatus deposit={item} /></td>}<td className="align-right amount-cell">{money(item.amount)}</td>{onConfirm && <td className="align-right">{item.status === 'pending' && item.paymentStatus !== 'failed' ? <button className="button button-approve" onClick={() => onConfirm(item)}>Confirm</button> : '—'}</td>}</tr>)}</tbody>
       </table>
       {!items.length && <EmptyState icon="deposits" title="No deposits yet" text="Recorded member deposits will appear here." />}
     </div>
@@ -806,6 +814,14 @@ function LoanTable({ loans, onDecision, onInspect, onRepay }) {
       {!loans.length && <EmptyState icon="loans" title="No loan applications" text="New applications will appear here for review." />}
     </div>
   )
+}
+
+// USSD deposits carry a paymentStatus from the Mobile Money prompt.
+function DepositStatus({ deposit }) {
+  if (deposit.status !== 'pending') return <span className="status-pill status-active">Confirmed</span>
+  if (deposit.paymentStatus === 'failed') return <span className="status-pill status-rejected">Prompt failed</span>
+  if (deposit.paymentStatus === 'prompt_sent') return <span className="status-pill status-pending">Awaiting payment</span>
+  return <span className="status-pill status-pending">Pending</span>
 }
 
 function StatusPill({ status }) {
