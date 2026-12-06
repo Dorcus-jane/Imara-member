@@ -67,8 +67,8 @@ simultaneous requests), deposits, balances, statements and screen length.
 `npm run test:emulator` runs an end-to-end check on the real Functions and
 Firestore emulators, including `firestore.rules`. It needs Java, the
 `USSD_WEBHOOK_SECRET` line in `functions/.secret.local`, and a one-time
-emulator download. It has not been run yet: the download was too slow on the
-network where it was written.
+emulator download. Browser (CORS) rules are tested by `npm test` instead,
+because the emulator allows every origin.
 
 ## Local test with the simulator
 

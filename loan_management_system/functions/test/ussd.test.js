@@ -11,7 +11,8 @@ const logs = [];
 
 // Load the real ussd.js with Firebase replaced by the in-memory fake.
 const mocks = {
-  "firebase-admin": fake.adminModule,
+  "firebase-admin/app": fake.appModule,
+  "firebase-admin/firestore": fake.firestoreModule,
   "firebase-functions/v2/https": {
     onRequest: (options, handler) => Object.assign(handler, {options}),
   },

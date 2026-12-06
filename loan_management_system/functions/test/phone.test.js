@@ -10,7 +10,8 @@ const Module = require("node:module");
 function loadFunctionsNormalizer() {
   const originalLoad = Module._load;
   const stub = {
-    "firebase-admin": {apps: [{}], firestore: () => ({})},
+    "firebase-admin/app": {getApps: () => [{}]},
+    "firebase-admin/firestore": {getFirestore: () => ({})},
     "firebase-functions/v2/https": {onRequest: () => () => {}},
     "firebase-functions": {logger: {}},
     "firebase-functions/params": {defineSecret: () => ({value: () => ""})},

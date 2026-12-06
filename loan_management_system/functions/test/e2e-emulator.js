@@ -102,17 +102,7 @@ async function clientRead(uid, docPath) {
   await check("GET -> 405", async () => {
     assert.equal((await post(null, {method: "GET"})).status, 405);
   });
-  await check("CORS: localhost allowed, other sites not", async () => {
-    const preflight = (origin) => fetch(`${FN}?key=${KEY}`, {
-      method: "OPTIONS", headers: {"origin": origin,
-        "access-control-request-method": "POST",
-        "access-control-request-headers": "content-type"}});
-    const local = await preflight("http://localhost:5173");
-    assert.equal(local.headers.get("access-control-allow-origin"),
-        "http://localhost:5173");
-    const evil = await preflight("https://evil.example");
-    assert.equal(evil.headers.get("access-control-allow-origin"), null);
-  });
+  // CORS is covered by test/cors.test.js: the emulator allows every origin.
 
   console.log("USSD sessions (Africa's Talking form posts)");
   await check("first dial asks for a new PIN", async () => {
