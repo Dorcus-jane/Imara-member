@@ -261,12 +261,25 @@ test("creates a pending loan request", async () => {
   const screens = await dial(["3", "200000", "2", "1234"]);
   assert.match(screens[1], /Available loan limit: UGX 500000/);
   assert.match(screens.at(-1), /UGX 200000 has been received/);
+  // Nothing sends SMS or WhatsApp, so the screen must not promise one.
+  assert.doesNotMatch(screens.at(-1), /SMS|WhatsApp/i);
   const loans = fake.all("loans");
   assert.equal(loans.length, 1);
   assert.equal(loans[0].status, "pending");
   assert.equal(loans[0].termMonths, 3);
   assert.equal(loans[0].memberId, "m1");
   assert.equal(loans[0].userId, "u1");
+});
+
+test("option 1 shows the loan once the SACCO approves it", async () => {
+  await setPin();
+  await dial(["3", "200000", "2", "1234"]);
+  const [loan] = fake.all("loans");
+  // What the web admin writes when it approves a loan.
+  fake.seed("loans", loan.id, {...loan, status: "active",
+    outstandingBalance: 212000, schedule: []});
+  assert.match((await dial(["1", "1234"])).at(-1),
+      /Active Loan: UGX 212000\./);
 });
 
 test("allows only one loan request awaiting approval", async () => {
