@@ -5,30 +5,91 @@ requests using either JSON or `application/x-www-form-urlencoded` fields:
 `sessionId`, `serviceCode`, `phoneNumber`, and cumulative `text`. Responses
 are plain text prefixed with `CON ` or `END `.
 
-The webhook matches normalized Ugandan phone numbers to `users.phone` (or to
-a linked member in `members`), and writes loan requests and deposit requests
-to the existing `loans` and `deposits` collections. Balances are derived from
-the current deposit and loan records. Mini statements read `transactions`
-when available and otherwise combine the existing deposits, loans, and
-repayments collections.
+The webhook finds the member by phone number in `members` (the record the
+SACCO admin keeps), so a member does not need a mobile-app account to use
+USSD. It writes loan requests and deposit requests to the existing `loans` and
+`deposits` collections, keyed by `memberId` (`userId` is set when the member
+has an app account, otherwise `null`). Balances come from the member's deposit
+and loan records. Mini statements read `transactions` when available and
+otherwise combine deposits, loans and repayments.
 
-## Local test
+Rules the webhook enforces:
 
-From the project root, run:
+- Every request must carry the webhook key (see below), or it gets `403`.
+- USSD PINs are salted scrypt hashes in the `ussdPins` collection, which apps
+  and browsers cannot read or write (see `firestore.rules`).
+- Every step that changes something checks the PIN again in the same request,
+  including the last step of "Change PIN".
+- Five wrong PINs lock USSD for 15 minutes.
+- A member can have only one loan request awaiting approval. The amount must
+  fit within `members.loanLimit` minus outstanding active loans, and an
+  overdue loan blocks new requests. This is checked inside the transaction
+  that creates the loan, so simultaneous sessions cannot get around it.
 
-```powershell
-npx firebase-tools emulators:start --only functions,firestore
+## Phone numbers
+
+Member phone numbers are stored as `+2567XXXXXXXX`. The web admin converts
+whatever is typed (`0712 345 678`, `+256-712-345-678`, ...) to that format and
+refuses invalid or duplicate numbers, and `firestore.rules` rejects any other
+format. Records saved earlier as `0712345678`, `256712345678` or `712345678`
+are still found; records saved with spaces or dashes must be corrected once.
+
+## Webhook key
+
+Africa's Talking cannot sign its callbacks, so the callback URL carries a
+secret. Create it once:
+
+```bash
+npx firebase-tools functions:secrets:set USSD_WEBHOOK_SECRET
 ```
 
-Open `/ussd-simulator.html` on the local Hosting/Vite server and enter the
-phone number linked to an activated member account. The simulator sends
-requests to `http://127.0.0.1:5001/wallet-application-1bd18/us-central1/ussdWebhook`.
-The Firestore Emulator starts empty; add a `members` document and a linked
-`users` document in the Emulator UI (`http://127.0.0.1:4000`) before testing.
-Set the user's `memberId`, `memberNo`, `name`, and phone number to match the
-member record.
-USSD PINs are stored as salted scrypt hashes. A first-time PIN must be set
-before dialing again to use the menu.
+and register this callback URL in the Africa's Talking USSD dashboard:
+
+```
+https://us-central1-wallet-application-1bd18.cloudfunctions.net/ussdWebhook?key=<the secret>
+```
+
+Browsers can call the webhook only from `localhost` / `127.0.0.1` pages (the
+simulator); the USSD gateway is a server and is not affected by this.
+
+## Tests
+
+```bash
+cd functions
+npm test
+```
+
+The tests run the real `ussd.js` against an in-memory Firestore and cover the
+webhook key, phone formats, PIN setup, lockout and change, loans (including
+simultaneous requests), deposits, balances, statements and screen length.
+`firebase deploy` runs lint and the tests first.
+
+`npm run test:emulator` runs an end-to-end check on the real Functions and
+Firestore emulators, including `firestore.rules`. It needs Java, the
+`USSD_WEBHOOK_SECRET` line in `functions/.secret.local`, and a one-time
+emulator download. It has not been run yet: the download was too slow on the
+network where it was written.
+
+## Local test with the simulator
+
+1. Put the secrets in `functions/.secret.local`:
+
+   ```
+   USSD_WEBHOOK_SECRET=any-local-value
+   USSD_MOMO_API_TOKEN=any-local-value
+   ```
+
+2. From the project root, run:
+
+   ```bash
+   npx firebase-tools emulators:start --only functions,firestore
+   ```
+
+3. In the Emulator UI (`http://127.0.0.1:4000`) add a `members` document with
+   `name`, `memberNo`, `phone` (as `+2567XXXXXXXX`) and `loanLimit`.
+4. Run the web app (`npm run dev` in `web/`), open `/ussd-simulator.html`,
+   enter the webhook key and the member's phone number, and dial. The first
+   session sets the USSD PIN; dial again to use the menu.
 
 ## Mobile Money collection
 
@@ -37,22 +98,24 @@ Functions environment (for example in
 `functions/.env.wallet-application-1bd18`) and set the token as a Firebase
 secret:
 
-```powershell
+```bash
 npx firebase-tools functions:secrets:set USSD_MOMO_API_TOKEN
 ```
 
-For emulator-only testing, put the token in `.secret.local` beside
-`firebase.json`. The configured HTTPS gateway must accept a JSON `POST` with
-`phoneNumber`, `amount`, `currency`,
-`reference`, and `metadata`, and return a successful HTTP status. The API
-token is sent in the Authorization header. Without these values, requests are still
-recorded as pending but the webhook reports that it could not send a payment
-prompt; emulator testing does not require gateway credentials.
+The configured HTTPS gateway must accept a JSON `POST` with `phoneNumber`,
+`amount`, `currency`, `reference`, and `metadata`, and return a successful
+HTTP status. The API token is sent in the Authorization header. Without these
+values, requests are still recorded but marked `paymentStatus: "failed"`; the
+web admin shows them as "Prompt failed" and will not confirm them.
+
+Deposits whose prompt was sent show as "Awaiting payment" until an admin
+confirms them. Confirming them automatically needs a payment callback from
+your Mobile Money provider, which is not built yet.
 
 Set `SACCO_NAME` to change the menu heading. `USSD_LOAN_ANNUAL_RATE` controls
 the annual interest rate attached to a USSD loan application (defaults to
 12). After configuration, deploy with:
 
-```powershell
-npx firebase-tools deploy --only functions
+```bash
+npx firebase-tools deploy --only functions,firestore:rules
 ```

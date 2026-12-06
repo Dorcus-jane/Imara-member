@@ -24,14 +24,15 @@
         "*.local"
       ],
       "predeploy": [
-        "functions\\node_modules\\.bin\\eslint.cmd functions"
+        "npm --prefix functions run lint",
+        "npm --prefix functions test"
       ]
     }
   ],
   "hosting": {
     "public": "web/dist",
     "predeploy": [
-      "web\\node_modules\\.bin\\vite.cmd build web"
+      "npm --prefix web run build"
     ],
     "ignore": [
       "firebase.json",

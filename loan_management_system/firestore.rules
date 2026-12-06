@@ -44,7 +44,16 @@ service cloud.firestore {
     match /members/{memberId} {
       allow read: if isAdmin()
         || (verifiedEmail() && resource.data.email == request.auth.token.email);
-      allow write: if isAdmin();
+      // USSD finds members by phone, so it must be stored as +2567XXXXXXXX.
+      allow create, update: if isAdmin()
+        && request.resource.data.phone is string
+        && request.resource.data.phone.matches('[+]256[37][0-9]{8}');
+      allow delete: if isAdmin();
+    }
+
+    // USSD PIN hashes: read and written only by the ussdWebhook function.
+    match /ussdPins/{memberId} {
+      allow read, write: if false;
     }
 
     match /deposits/{depositId} {

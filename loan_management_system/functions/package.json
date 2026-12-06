@@ -3,6 +3,8 @@
   "description": "Cloud Functions for Firebase",
   "scripts": {
     "lint": "eslint .",
+    "test": "node --test test/ussd.test.js test/phone.test.js",
+    "test:emulator": "cd .. && npx firebase-tools emulators:exec --only functions,firestore --project demo-imara \"node functions/test/e2e-emulator.js\"",
     "serve": "firebase emulators:start --only functions",
     "shell": "firebase functions:shell",
     "start": "npm run shell",

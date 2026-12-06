@@ -17,6 +17,10 @@ module.exports = {
   },
   overrides: [
     {
+      files: ["test/**/*.js"],
+      parserOptions: {ecmaVersion: 2022},
+    },
+    {
       files: ["**/*.spec.*"],
       env: {
         mocha: true,
