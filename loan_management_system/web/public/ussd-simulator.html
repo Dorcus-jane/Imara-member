@@ -31,6 +31,8 @@
       <section class="panel" aria-label="USSD session">
         <label for="endpoint">Local Functions Emulator URL</label>
         <input id="endpoint" type="url" />
+        <label for="key">Webhook key (USSD_WEBHOOK_SECRET in functions/.secret.local)</label>
+        <input id="key" type="password" autocomplete="off" />
         <label for="phone">Member phone number</label>
         <input id="phone" type="tel" value="+256" autocomplete="tel" />
         <div class="screen" aria-live="polite"><pre id="screen">Start a session to see the USSD menu.</pre></div>
@@ -52,6 +54,7 @@
     <script>
       const projectId = "wallet-application-1bd18";
       const endpoint = document.getElementById("endpoint");
+      const key = document.getElementById("key");
       const phone = document.getElementById("phone");
       const screen = document.getElementById("screen");
       const replyForm = document.getElementById("reply-form");
@@ -71,7 +74,9 @@
         status.textContent = "";
         send.disabled = true;
         try {
-          const response = await fetch(endpoint.value.trim(), {
+          const url = new URL(endpoint.value.trim());
+          url.searchParams.set("key", key.value);
+          const response = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -104,6 +109,10 @@
       function startSession() {
         if (!phone.value.trim()) {
           status.textContent = "Enter the registered member phone number first.";
+          return;
+        }
+        if (!key.value) {
+          status.textContent = "Enter the webhook key first.";
           return;
         }
         sessionId = `sim-${crypto.randomUUID()}`;

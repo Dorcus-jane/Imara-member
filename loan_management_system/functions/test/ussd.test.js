@@ -1,0 +1,407 @@
+/* eslint-disable require-jsdoc */
+const {test, beforeEach} = require("node:test");
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const Module = require("node:module");
+const {createFakeFirestore} = require("./fakeFirestore");
+
+const SECRET = "test-webhook-secret";
+const fake = createFakeFirestore();
+const logs = [];
+
+// Load the real ussd.js with Firebase replaced by the in-memory fake.
+const mocks = {
+  "firebase-admin": fake.adminModule,
+  "firebase-functions/v2/https": {
+    onRequest: (options, handler) => Object.assign(handler, {options}),
+  },
+  "firebase-functions": {
+    logger: {
+      error: (...args) => logs.push(args),
+      warn: (...args) => logs.push(args),
+    },
+  },
+  "firebase-functions/params": {
+    defineSecret: (name) => ({value: () => process.env[name] || ""}),
+  },
+};
+const originalLoad = Module._load;
+Module._load = function(request, ...rest) {
+  return Object.prototype.hasOwnProperty.call(mocks, request) ?
+    mocks[request] : originalLoad.call(this, request, ...rest);
+};
+const {ussdWebhook, LOCAL_ORIGINS} = require("../ussd");
+Module._load = originalLoad;
+
+const PHONE = "+256712345678";
+let sessionCounter = 0;
+
+beforeEach(() => {
+  fake.reset();
+  logs.length = 0;
+  process.env.USSD_WEBHOOK_SECRET = SECRET;
+  delete process.env.USSD_MOMO_API_URL;
+  delete process.env.USSD_MOMO_API_TOKEN;
+  delete process.env.FUNCTIONS_EMULATOR;
+  fake.seed("members", "m1", {
+    name: "Grace Nakato", memberNo: "IM-001", phone: PHONE,
+    email: "grace@example.com", loanLimit: 500000,
+  });
+  fake.seed("users", "u1", {
+    memberId: "m1", memberNo: "IM-001", name: "Grace Nakato",
+    email: "grace@example.com", phone: PHONE,
+  });
+});
+
+async function post(body, {key = SECRET, method = "POST", raw} = {}) {
+  const response = {status: 0, text: "", headers: {}};
+  const res = {
+    status(code) {
+      response.status = code;
+      return res;
+    },
+    type() {
+      return res;
+    },
+    set(name, value) {
+      response.headers[name] = value;
+      return res;
+    },
+    send(text) {
+      response.text = text;
+      return res;
+    },
+  };
+  const req = {
+    method,
+    query: key === null ? {} : {key},
+    body: raw ? Buffer.from(raw) : body,
+    rawBody: raw ? Buffer.from(raw) : undefined,
+    get: (name) => (name.toLowerCase() === "content-type" && raw ?
+      "application/x-www-form-urlencoded" : "application/json"),
+  };
+  await ussdWebhook(req, res);
+  return response;
+}
+
+function newSession() {
+  sessionCounter += 1;
+  return `ATUid_test_${sessionCounter}`;
+}
+
+// Sends one request, as the gateway does for each step of a session.
+async function send(text, {phone = PHONE, sessionId = newSession()} = {}) {
+  const response = await post({sessionId, serviceCode: "*123#",
+    phoneNumber: phone, text});
+  assert.equal(response.status, 200, response.text);
+  return response.text;
+}
+
+// Plays a whole session step by step and returns every screen.
+async function dial(steps, {phone = PHONE} = {}) {
+  const sessionId = newSession();
+  const screens = [await send("", {phone, sessionId})];
+  let text = "";
+  for (const step of steps) {
+    text = text ? `${text}*${step}` : step;
+    screens.push(await send(text, {phone, sessionId}));
+  }
+  return screens;
+}
+
+async function setPin(pin = "1234", phone = PHONE) {
+  const screens = await dial([pin, pin], {phone});
+  assert.match(screens.at(-1), /Your USSD PIN is set/);
+}
+
+// ---------- Webhook security (problem 2) ----------
+
+test("rejects requests without the webhook key", async () => {
+  const response = await post(
+      {sessionId: "s", phoneNumber: PHONE, text: ""}, {key: null});
+  assert.equal(response.status, 403);
+  assert.equal(fake.all("ussdPins").length, 0);
+});
+
+test("rejects requests with a wrong key", async () => {
+  const response = await post(
+      {sessionId: "s", phoneNumber: PHONE, text: ""}, {key: "guess"});
+  assert.equal(response.status, 403);
+});
+
+test("rejects every request when no webhook secret is configured", async () => {
+  delete process.env.USSD_WEBHOOK_SECRET;
+  const response = await post(
+      {sessionId: "s", phoneNumber: PHONE, text: ""}, {key: ""});
+  assert.equal(response.status, 403);
+});
+
+test("rejects non-POST requests", async () => {
+  const response = await post({}, {method: "GET"});
+  assert.equal(response.status, 405);
+});
+
+test("accepts Africa's Talking form-encoded requests", async () => {
+  const raw = new URLSearchParams({sessionId: "s1", serviceCode: "*123#",
+    phoneNumber: PHONE, text: ""}).toString();
+  const response = await post(undefined, {raw});
+  assert.equal(response.status, 200);
+  assert.match(response.text, /^CON .*First-Time PIN Setup/s);
+});
+
+test("CORS allows only local dev origins", () => {
+  assert.notEqual(ussdWebhook.options.cors, true);
+  for (const origin of ["http://localhost:5173", "http://127.0.0.1:5000",
+    "http://localhost"]) {
+    assert.ok(LOCAL_ORIGINS.test(origin), origin);
+  }
+  for (const origin of ["https://evil.example", "http://localhost.evil.com",
+    "http://evil.com/?localhost", "null"]) {
+    assert.ok(!LOCAL_ORIGINS.test(origin), origin);
+  }
+});
+
+// ---------- Finding the member (problems 3 and 4) ----------
+
+test("finds the member whatever format the number is dialled in", async () => {
+  for (const phone of ["+256712345678", "256712345678", "0712345678",
+    "+256 712 345 678"]) {
+    assert.match(await send("", {phone}), /First-Time PIN Setup/, phone);
+  }
+});
+
+test("finds members saved in an older unspaced format", async () => {
+  fake.seed("members", "m2", {name: "Peter Okello", memberNo: "IM-002",
+    phone: "0701234567", loanLimit: 0});
+  assert.match(await send("", {phone: "+256701234567"}),
+      /First-Time PIN Setup/);
+});
+
+test("rejects unknown and invalid numbers", async () => {
+  assert.match(await send("", {phone: "+256799999999"}), /not registered/);
+  assert.match(await send("", {phone: "+15551234567"}),
+      /Invalid phone number/);
+});
+
+test("works for a member with no mobile-app account", async () => {
+  fake.seed("members", "m3", {name: "Sarah Achieng", memberNo: "IM-003",
+    phone: "+256772000111", loanLimit: 200000});
+  fake.seed("deposits", "d1", {memberId: "m3", userId: null,
+    amount: 80000, status: "confirmed"});
+  await setPin("4321", "+256772000111");
+  const screens = await dial(["1", "4321"], {phone: "+256772000111"});
+  assert.match(screens.at(-1), /Savings: UGX 80000\./);
+  const loan = await dial(["3", "50000", "1", "4321"],
+      {phone: "+256772000111"});
+  assert.match(loan.at(-1), /has been received/);
+  const [saved] = fake.all("loans");
+  assert.equal(saved.memberId, "m3");
+  assert.equal(saved.userId, null);
+});
+
+test("reports duplicated phone numbers instead of guessing", async () => {
+  fake.seed("members", "m9", {name: "Copy", memberNo: "IM-009",
+    phone: "0712345678"});
+  assert.match(await send(""), /could not identify your account/);
+});
+
+// ---------- PINs ----------
+
+test("first-time PIN setup stores only a hash, away from user records",
+    async () => {
+      assert.match((await dial(["1234", "9999"])).at(-1), /did not match/);
+      await setPin("1234");
+      const pin = fake.get("ussdPins", "m1");
+      assert.match(pin.pinHash, /^scrypt\$/);
+      assert.ok(!JSON.stringify(pin).includes("1234"));
+      assert.equal(fake.get("users", "u1").pinHash, undefined);
+      assert.equal(fake.get("members", "m1").pinHash, undefined);
+      assert.match((await dial([])).at(-1), /^CON Welcome/);
+    });
+
+test("locks the PIN after five wrong attempts", async () => {
+  await setPin("1234");
+  for (let i = 0; i < 4; i++) {
+    assert.match((await dial(["1", "0000"])).at(-1), /Incorrect PIN/);
+  }
+  assert.match((await dial(["1", "0000"])).at(-1), /locked/);
+  assert.match((await dial(["1", "1234"])).at(-1), /locked/);
+});
+
+// ---------- Changing the PIN (problem 1) ----------
+
+test("changes the PIN when the current PIN is right", async () => {
+  await setPin("1234");
+  const screens = await dial(["5", "1234", "5678", "5678"]);
+  assert.match(screens.at(-1), /updated successfully/);
+  assert.match((await dial(["1", "5678"])).at(-1), /Savings/);
+  assert.match((await dial(["1", "1234"])).at(-1), /Incorrect PIN/);
+});
+
+test("a single crafted request cannot change the PIN without it",
+    async () => {
+      await setPin("1234");
+      assert.match(await send("5*0000*9999*9999"), /Incorrect PIN/);
+      assert.equal(fake.get("ussdPins", "m1").failedAttempts, 1);
+      assert.match((await dial(["1", "9999"])).at(-1), /Incorrect PIN/);
+      assert.match((await dial(["1", "1234"])).at(-1), /Savings/);
+    });
+
+test("does not change the PIN when the new PINs differ", async () => {
+  await setPin("1234");
+  assert.match(await send("5*1234*5678*8765"), /did not match/);
+  assert.match((await dial(["1", "1234"])).at(-1), /Savings/);
+});
+
+// ---------- Quick loans (problem 6) ----------
+
+test("creates a pending loan request", async () => {
+  await setPin();
+  const screens = await dial(["3", "200000", "2", "1234"]);
+  assert.match(screens[1], /Available loan limit: UGX 500000/);
+  assert.match(screens.at(-1), /UGX 200000 has been received/);
+  const loans = fake.all("loans");
+  assert.equal(loans.length, 1);
+  assert.equal(loans[0].status, "pending");
+  assert.equal(loans[0].termMonths, 3);
+  assert.equal(loans[0].memberId, "m1");
+  assert.equal(loans[0].userId, "u1");
+});
+
+test("allows only one loan request awaiting approval", async () => {
+  await setPin();
+  await dial(["3", "200000", "2", "1234"]);
+  assert.match((await dial(["3"])).at(-1), /awaiting approval/);
+  assert.match(await send("3*100000*1*1234"), /awaiting approval/);
+  assert.equal(fake.all("loans").length, 1);
+});
+
+test("two sessions at the same moment create only one loan", async () => {
+  await setPin();
+  const results = await Promise.all([
+    send("3*300000*1*1234"),
+    send("3*300000*1*1234"),
+    send("3*300000*1*1234"),
+  ]);
+  assert.equal(fake.all("loans").length, 1);
+  assert.equal(results.filter((r) => /has been received/.test(r)).length, 1);
+  assert.equal(results.filter((r) => /awaiting approval/.test(r)).length, 2);
+});
+
+test("outstanding loans reduce the amount a member can request", async () => {
+  await setPin();
+  fake.seed("loans", "active1", {memberId: "m1", userId: "u1",
+    status: "active", amount: 400000, outstandingBalance: 350000,
+    schedule: []});
+  assert.match((await dial(["3"])).at(1), /limit: UGX 150000/);
+  assert.match((await dial(["3", "200000"])).at(-1), /exceeds/);
+  assert.match(await send("3*200000*1*1234"), /exceeds/);
+  assert.match((await dial(["3", "150000", "1", "1234"])).at(-1),
+      /has been received/);
+});
+
+test("overdue loans block new requests", async () => {
+  await setPin();
+  fake.seed("loans", "late", {memberId: "m1", status: "active",
+    amount: 100000, outstandingBalance: 50000,
+    schedule: [{dueDate: "2020-01-01", payment: 50000, paid: 0}]});
+  assert.match((await dial(["3"])).at(-1), /overdue/);
+  assert.match(await send("3*10000*1*1234"), /overdue/);
+});
+
+test("retrying the same session does not duplicate a loan", async () => {
+  await setPin();
+  const sessionId = newSession();
+  await send("3*100000*1*1234", {sessionId});
+  assert.match(await send("3*100000*1*1234", {sessionId}),
+      /already received/);
+  assert.equal(fake.all("loans").length, 1);
+});
+
+// ---------- Deposits, balances and statements ----------
+
+test("deposit request is recorded as failed without a gateway", async () => {
+  await setPin();
+  const screens = await dial(["2", "50000", "1", "1234"]);
+  assert.match(screens.at(-1), /could not send a Mobile Money prompt/);
+  const [deposit] = fake.all("deposits");
+  assert.equal(deposit.status, "pending");
+  assert.equal(deposit.paymentStatus, "failed");
+  assert.equal(deposit.memberId, "m1");
+});
+
+test("deposit request reaches the Mobile Money gateway", async () => {
+  await setPin();
+  let received;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      received = {auth: req.headers.authorization, body: JSON.parse(body)};
+      res.setHeader("x-request-id", "gw-1");
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    process.env.FUNCTIONS_EMULATOR = "true";
+    process.env.USSD_MOMO_API_URL =
+      `http://127.0.0.1:${server.address().port}/collect`;
+    process.env.USSD_MOMO_API_TOKEN = "momo-token";
+    const screens = await dial(["2", "50000", "1", "1234"],
+        {phone: "0712345678"});
+    assert.match(screens.at(-1), /enter your Mobile Money PIN/);
+  } finally {
+    server.close();
+  }
+  assert.equal(received.auth, "Bearer momo-token");
+  assert.equal(received.body.phoneNumber, PHONE);
+  assert.equal(received.body.amount, 50000);
+  const [deposit] = fake.all("deposits");
+  assert.equal(deposit.paymentStatus, "prompt_sent");
+  assert.equal(deposit.paymentRequestId, "gw-1");
+  assert.equal(deposit.reference, received.body.reference);
+});
+
+test("deposit can be cancelled", async () => {
+  await setPin();
+  assert.match((await dial(["2", "50000", "2"])).at(-1), /cancelled/);
+  assert.equal(fake.all("deposits").length, 0);
+});
+
+test("balance counts every confirmed deposit for the member", async () => {
+  await setPin();
+  fake.seed("deposits", "a", {memberId: "m1", userId: null,
+    amount: 100000, status: "confirmed"});
+  fake.seed("deposits", "b", {memberId: "m1", userId: "u1",
+    amount: 50000, status: "confirmed"});
+  fake.seed("deposits", "c", {memberId: "m1", amount: 70000,
+    status: "pending"});
+  fake.seed("deposits", "d", {memberId: "other", amount: 999,
+    status: "confirmed"});
+  assert.match((await dial(["1", "1234"])).at(-1),
+      /Savings: UGX 150000\. Active Loan: UGX 0\. Loan Limit: UGX 500000\./);
+});
+
+test("mini statement shows the three latest transactions", async () => {
+  await setPin();
+  const day = 86400000;
+  for (const [id, daysAgo, amount] of [["a", 9, 1000], ["b", 3, 2000],
+    ["c", 2, 3000], ["d", 1, 4000]]) {
+    fake.seed("deposits", id, {memberId: "m1", amount, status: "confirmed",
+      receivedAt: fake.timestamp(Date.now() - daysAgo * day)});
+  }
+  const statement = (await dial(["4", "1234"])).at(-1);
+  assert.match(statement, /4000[\s\S]*3000[\s\S]*2000/);
+  assert.doesNotMatch(statement, /1000\b/);
+});
+
+test("menu fits on one USSD screen even with a long name", async () => {
+  fake.seed("members", "m1", {name: "Christopherson-Mugisha Wamala",
+    memberNo: "IM-001", phone: PHONE, loanLimit: 0});
+  await setPin();
+  const menu = (await dial([])).at(-1);
+  assert.ok(menu.length - 4 <= 160, `${menu.length - 4} characters`);
+});
