@@ -70,6 +70,13 @@ Firestore emulators, including `firestore.rules`. It needs Java, the
 emulator download. Browser (CORS) rules are tested by `npm test` instead,
 because the emulator allows every origin.
 
+`npm run test:standalone` runs the same end-to-end checks against
+`standalone.js`, the version hosted on Vercel (Firestore emulator only).
+
+`npm run demo` starts the emulators with two demo members, a fake Mobile Money
+gateway and a relay on port 5055 for phones on the same Wi-Fi (used by the
+Expo app's development-only "Test USSD" screen). Stop it with Ctrl+C.
+
 ## Local test with the simulator
 
 1. Put the secrets in `functions/.secret.local`:
@@ -119,3 +126,34 @@ the annual interest rate attached to a USSD loan application (defaults to
 ```bash
 npx firebase-tools deploy --only functions,firestore:rules
 ```
+
+## Free hosting on Vercel (current setup)
+
+Cloud Functions need Firebase's paid Blaze plan, so the webhook runs on
+Vercel's free Hobby plan while the Firebase project stays on the free Spark
+plan. `standalone.js` serves the same handler as the Cloud Function;
+`api/ussd.js` is the Vercel entry point. Live callback URL for Africa's
+Talking:
+
+```
+https://imara-ussd.vercel.app/api/ussd?key=<USSD_WEBHOOK_SECRET>
+```
+
+Vercel project `imara-ussd`, Production environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `FIREBASE_SERVICE_ACCOUNT` | The service account key JSON (Firebase console, Project settings, Service accounts, Generate new private key) |
+| `USSD_WEBHOOK_SECRET` | The `?key=` value in the callback URL |
+| `USSD_ALLOWED_ORIGINS` | Pages allowed to call it from a browser, comma separated (the admin site's USSD simulator) |
+| `USSD_MOMO_API_URL`, `USSD_MOMO_API_TOKEN` | Mobile Money gateway, once there is one |
+
+Deploy from this folder (`.vercelignore` keeps secrets and tests out):
+
+```bash
+npx vercel deploy --prod
+```
+
+`node standalone.js` also runs it as a plain server on `PORT` (default 8080)
+for any other host. To move to Cloud Functions instead, upgrade to Blaze and
+deploy `ussdWebhook` as described above; the code is the same.

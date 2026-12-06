@@ -7,8 +7,8 @@ const {
   FieldValue,
   Timestamp,
 } = require("firebase-admin/firestore");
-const {onRequest} = require("firebase-functions/v2/https");
-const {logger} = require("firebase-functions");
+// The logger alone: the whole package adds seconds to every cold start.
+const logger = require("firebase-functions/logger");
 const {defineSecret} = require("firebase-functions/params");
 
 if (getApps().length === 0) {
@@ -762,41 +762,50 @@ async function handleSession({sessionId, phoneNumber, text}) {
   return end("Invalid menu selection. Please dial again.");
 }
 
-exports.ussdWebhook = onRequest(
-    {
-      cors: LOCAL_ORIGINS,
-      maxInstances: 10,
-      secrets: [mobileMoneyToken, webhookSecret],
-    },
-    async (req, res) => {
-      if (req.method !== "POST") {
-        res.set("Allow", "POST");
-        return responseText(res, end("POST requests only."), 405);
-      }
-      if (!hasValidKey(req, webhookSecret.value())) {
-        logger.warn("USSD request rejected: missing or wrong key");
-        return responseText(res, end("Unauthorized."), 403);
-      }
+/**
+ * Handles one USSD callback. Used by the Firebase function (index.js) and by
+ * standalone.js, which runs the same code on other hosts (such as Vercel).
+ * @param {object} req Express-style request.
+ * @param {object} res Express-style response.
+ * @return {Promise<void>}
+ */
+async function handleUssdRequest(req, res) {
+  if (req.method !== "POST") {
+    res.set("Allow", "POST");
+    return responseText(res, end("POST requests only."), 405);
+  }
+  if (!hasValidKey(req, webhookSecret.value())) {
+    logger.warn("USSD request rejected: missing or wrong key");
+    return responseText(res, end("Unauthorized."), 403);
+  }
 
-      try {
-        const body = parseBody(req);
-        const text = body.text === undefined ? "" : String(body.text);
-        if (text.length > 256) {
-          return responseText(res, end("Invalid request. Please try again."));
-        }
-        const result = await handleSession({
-          sessionId: String(body.sessionId || ""),
-          phoneNumber: String(body.phoneNumber || ""),
-          text,
-        });
-        return responseText(res, result);
-      } catch (error) {
-        logger.error("USSD request failed", {error: error.message});
-        return responseText(
-            res, end("We could not process your request. Please try again."));
-      }
+  try {
+    const body = parseBody(req);
+    const text = body.text === undefined ? "" : String(body.text);
+    if (text.length > 256) {
+      return responseText(res, end("Invalid request. Please try again."));
+    }
+    const result = await handleSession({
+      sessionId: String(body.sessionId || ""),
+      phoneNumber: String(body.phoneNumber || ""),
+      text,
     });
+    return responseText(res, result);
+  } catch (error) {
+    logger.error("USSD request failed", {error: error.message});
+    return responseText(
+        res, end("We could not process your request. Please try again."));
+  }
+}
 
-// Exported for tests only; index.js deploys ussdWebhook alone.
+exports.handleUssdRequest = handleUssdRequest;
+// Cloud Functions settings, used by index.js.
+exports.webhookOptions = {
+  cors: LOCAL_ORIGINS,
+  maxInstances: 10,
+  secrets: [mobileMoneyToken, webhookSecret],
+};
+
+// Exported for tests only.
 exports.normalizePhone = normalizePhone;
 exports.LOCAL_ORIGINS = LOCAL_ORIGINS;

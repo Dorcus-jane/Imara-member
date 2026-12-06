@@ -18,7 +18,10 @@ if (!keyLine) {
 
 const PROJECT = "demo-imara";
 const KEY = keyLine.split("=").slice(1).join("=").trim();
-const FN = `http://127.0.0.1:5001/${PROJECT}/us-central1/ussdWebhook`;
+// --standalone: test standalone.js (the free-hosting version) instead of
+// the Firebase function, started as its own server like on Vercel.
+const STANDALONE = process.argv.includes("--standalone");
+let FN = `http://127.0.0.1:5001/${PROJECT}/us-central1/ussdWebhook`;
 const FS = `http://${process.env.FIRESTORE_EMULATOR_HOST}`;
 const PHONE = "+256712345678";
 
@@ -80,7 +83,31 @@ async function clientRead(uid, docPath) {
   return response.status;
 }
 
+async function startStandalone() {
+  const {spawn} = require("node:child_process");
+  const port = 5070;
+  const env = {...process.env, PORT: String(port), GCLOUD_PROJECT: PROJECT,
+    USSD_WEBHOOK_SECRET: KEY};
+  delete env.USSD_MOMO_API_URL;
+  const child = spawn(process.execPath,
+      [path.join(__dirname, "../standalone.js")],
+      {env, stdio: ["ignore", "pipe", "inherit"]});
+  process.on("exit", () => child.kill());
+  await new Promise((resolve, reject) => {
+    child.stdout.on("data", (data) => {
+      if (String(data).includes("listening")) resolve();
+    });
+    child.on("exit", (code) =>
+      reject(new Error(`standalone.js exited with code ${code}`)));
+  });
+  return `http://127.0.0.1:${port}/api/ussd`;
+}
+
 (async () => {
+  if (STANDALONE) {
+    FN = await startStandalone();
+    console.log(`Testing standalone.js at ${FN}`);
+  }
   await db.doc("admins/admin1").set({});
   await db.doc("members/m1").set({name: "Grace Nakato", memberNo: "IM-001",
     phone: PHONE, email: "grace@example.com", loanLimit: 500000});

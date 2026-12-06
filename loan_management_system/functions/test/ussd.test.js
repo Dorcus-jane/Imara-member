@@ -13,14 +13,9 @@ const logs = [];
 const mocks = {
   "firebase-admin/app": fake.appModule,
   "firebase-admin/firestore": fake.firestoreModule,
-  "firebase-functions/v2/https": {
-    onRequest: (options, handler) => Object.assign(handler, {options}),
-  },
-  "firebase-functions": {
-    logger: {
-      error: (...args) => logs.push(args),
-      warn: (...args) => logs.push(args),
-    },
+  "firebase-functions/logger": {
+    error: (...args) => logs.push(args),
+    warn: (...args) => logs.push(args),
   },
   "firebase-functions/params": {
     defineSecret: (name) => ({value: () => process.env[name] || ""}),
@@ -31,7 +26,9 @@ Module._load = function(request, ...rest) {
   return Object.prototype.hasOwnProperty.call(mocks, request) ?
     mocks[request] : originalLoad.call(this, request, ...rest);
 };
-const {ussdWebhook, LOCAL_ORIGINS} = require("../ussd");
+const {
+  handleUssdRequest: ussdWebhook, webhookOptions, LOCAL_ORIGINS,
+} = require("../ussd");
 Module._load = originalLoad;
 
 const PHONE = "+256712345678";
@@ -151,7 +148,7 @@ test("accepts Africa's Talking form-encoded requests", async () => {
 });
 
 test("CORS allows only local dev origins", () => {
-  assert.notEqual(ussdWebhook.options.cors, true);
+  assert.equal(webhookOptions.cors, LOCAL_ORIGINS);
   for (const origin of ["http://localhost:5173", "http://127.0.0.1:5000",
     "http://localhost"]) {
     assert.ok(LOCAL_ORIGINS.test(origin), origin);

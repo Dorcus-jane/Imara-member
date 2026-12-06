@@ -7,7 +7,10 @@
  * See a full list of supported triggers at https://firebase.google.com/docs/functions
  */
 
-const {setGlobalOptions} = require("firebase-functions");
+// v2/options alone loads much faster than the whole package.
+const {setGlobalOptions} = require("firebase-functions/v2/options");
+const {onRequest} = require("firebase-functions/v2/https");
+const {handleUssdRequest, webhookOptions} = require("./ussd");
 
 // For cost control, you can set the maximum number of containers that can be
 // running at the same time. This helps mitigate the impact of unexpected
@@ -21,4 +24,6 @@ const {setGlobalOptions} = require("firebase-functions");
 // this will be the maximum concurrent request count.
 setGlobalOptions({maxInstances: 10});
 
-exports.ussdWebhook = require("./ussd").ussdWebhook;
+// The USSD webhook as a Cloud Function (Blaze plan). standalone.js serves
+// the same handler on other hosts.
+exports.ussdWebhook = onRequest(webhookOptions, handleUssdRequest);
