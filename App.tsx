@@ -26,6 +26,7 @@ import RiskScoreScreen from './src/screens/RiskScoreScreen';
 import SignInScreen from './src/screens/SignInScreen';
 import SignUpScreen from './src/screens/SignUpScreen';
 import StatementsScreen from './src/screens/StatementsScreen';
+import UssdTesterScreen from './src/screens/UssdTesterScreen';
 import { colors } from './src/theme/theme';
 
 const Tab = createBottomTabNavigator();
@@ -106,6 +107,8 @@ export default function App() {
             <AuthStack.Screen name="SignUp">
               {(props) => <SignUpScreen {...props} onActivated={setMember} />}
             </AuthStack.Screen>
+            {/* Developer tool, left out of release builds. */}
+            {__DEV__ ? <AuthStack.Screen name="UssdTester" component={UssdTesterScreen} /> : null}
           </AuthStack.Navigator>
         )}
       </NavigationContainer>

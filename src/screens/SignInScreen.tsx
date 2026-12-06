@@ -88,6 +88,12 @@ export default function SignInScreen({ onSignIn, navigation }: Props) {
           <Text style={styles.helpBody}>Have a SACCO invitation? Activate your member account to get started.</Text>
         </SoftBox>
       </Pressable>
+
+      {__DEV__ ? (
+        <Pressable onPress={() => navigation.navigate('UssdTester')}>
+          <Text style={[styles.link, { textAlign: 'center' }]}>Developer: test USSD  →</Text>
+        </Pressable>
+      ) : null}
     </Screen>
   );
 }
