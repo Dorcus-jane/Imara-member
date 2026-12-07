@@ -1,16 +1,21 @@
 /* eslint-disable require-jsdoc */
 const crypto = require("crypto");
 const {promisify} = require("util");
-const admin = require("firebase-admin");
+const {initializeApp, getApps} = require("firebase-admin/app");
+const {
+  getFirestore,
+  FieldValue,
+  Timestamp,
+} = require("firebase-admin/firestore");
 const {onRequest} = require("firebase-functions/v2/https");
 const {logger} = require("firebase-functions");
 const {defineSecret} = require("firebase-functions/params");
 
-if (admin.apps.length === 0) {
-  admin.initializeApp();
+if (getApps().length === 0) {
+  initializeApp();
 }
 
-const db = admin.firestore();
+const db = getFirestore();
 const scrypt = promisify(crypto.scrypt);
 const PIN_LENGTH = 4;
 const PIN_ATTEMPT_LIMIT = 5;
@@ -249,7 +254,7 @@ async function verifyPin(memberId, pin, fieldsOnSuccess = {}) {
     if (await matchesPin(pin, current.pinHash)) {
       transaction.set(ref, {
         failedAttempts: 0,
-        lockedUntil: admin.firestore.FieldValue.delete(),
+        lockedUntil: FieldValue.delete(),
         ...fieldsOnSuccess,
       }, {merge: true});
       result = "valid";
@@ -259,7 +264,7 @@ async function verifyPin(memberId, pin, fieldsOnSuccess = {}) {
     const attempts = asNumber(current.failedAttempts) + 1;
     const update = {failedAttempts: attempts};
     if (attempts >= PIN_ATTEMPT_LIMIT) {
-      update.lockedUntil = admin.firestore.Timestamp.fromMillis(
+      update.lockedUntil = Timestamp.fromMillis(
           Date.now() + PIN_LOCK_MS);
       update.failedAttempts = 0;
       result = "locked";
@@ -429,8 +434,8 @@ async function createDeposit({sessionId, account, amount}) {
       method: "Mobile Money",
       reference,
       phone: account.phone,
-      receivedAt: admin.firestore.FieldValue.serverTimestamp(),
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      receivedAt: FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       createdBy: "USSD",
       status: "pending",
       source: "USSD",
@@ -458,7 +463,7 @@ async function createDeposit({sessionId, account, amount}) {
     await depositRef.update({
       paymentStatus: "prompt_sent",
       paymentRequestId: String(result.requestId || ""),
-      paymentPromptSentAt: admin.firestore.FieldValue.serverTimestamp(),
+      paymentPromptSentAt: FieldValue.serverTimestamp(),
     });
     return end(
         `Please enter your Mobile Money PIN on the prompt sent to your phone ` +
@@ -527,12 +532,12 @@ async function createLoanRequest({sessionId, account, amount, termMonths}) {
       guarantorName: "",
       guarantorPhone: "",
       status: "pending",
-      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      createdAt: FieldValue.serverTimestamp(),
       createdBy: "USSD",
       source: "USSD",
     });
     transaction.set(lockRef, {
-      lastLoanRequestAt: admin.firestore.FieldValue.serverTimestamp(),
+      lastLoanRequestAt: FieldValue.serverTimestamp(),
     }, {merge: true});
     outcome = "created";
   });
@@ -561,7 +566,7 @@ async function saveFirstPin(memberId, pin) {
     transaction.set(ref, {
       pinHash,
       failedAttempts: 0,
-      lockedUntil: admin.firestore.FieldValue.delete(),
+      lockedUntil: FieldValue.delete(),
     }, {merge: true});
     saved = true;
   });

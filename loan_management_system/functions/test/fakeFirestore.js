@@ -196,16 +196,19 @@ function createFakeFirestore() {
     },
   };
 
-  const firestore = () => db;
-  firestore.FieldValue = {
-    delete: () => DELETE,
-    serverTimestamp: () => SERVER_TIMESTAMP,
-  };
-  firestore.Timestamp = {fromMillis: (millis) => new FakeTimestamp(millis)};
-
   return {
     db,
-    adminModule: {apps: [], initializeApp() {}, firestore},
+    // Stand-ins for require("firebase-admin/app") and
+    // require("firebase-admin/firestore").
+    appModule: {getApps: () => [], initializeApp() {}},
+    firestoreModule: {
+      getFirestore: () => db,
+      FieldValue: {
+        delete: () => DELETE,
+        serverTimestamp: () => SERVER_TIMESTAMP,
+      },
+      Timestamp: {fromMillis: (millis) => new FakeTimestamp(millis)},
+    },
     reset() {
       tables = new Map();
     },
