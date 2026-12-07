@@ -4,10 +4,10 @@
 //
 //   npm --prefix functions run demo
 //
-// It starts the Functions and Firestore emulators with demo members, a fake
-// Mobile Money gateway (every prompt "succeeds") and a relay on port 5055
-// that phones on the same Wi-Fi can reach. Nothing here touches the real
-// Firebase project. Stop it with Ctrl+C.
+// It starts the Functions and Firestore emulators with demo members and a
+// relay on port 5055 that phones on the same Wi-Fi can reach. Like the live
+// service it has no Mobile Money gateway, so option 2 reports a deposit.
+// Nothing here touches the real Firebase project. Stop it with Ctrl+C.
 const http = require("node:http");
 const os = require("node:os");
 const fs = require("node:fs");
@@ -16,7 +16,6 @@ const {spawnSync} = require("node:child_process");
 
 const PROJECT = "demo-imara";
 const RELAY_PORT = 5055;
-const GATEWAY_PORT = 5056;
 const FN = `http://127.0.0.1:5001/${PROJECT}/us-central1/ussdWebhook`;
 
 const MEMBERS = [
@@ -32,13 +31,13 @@ if (!process.env.FIRESTORE_EMULATOR_HOST) {
   // Not inside the emulators yet: start them, running this file inside.
   const env = {
     ...process.env,
-    USSD_MOMO_API_URL: `http://127.0.0.1:${GATEWAY_PORT}/collect`,
     // Seconds the emulator waits for the function code to load (default
     // 10); a busy laptop can need longer.
     FUNCTIONS_DISCOVERY_TIMEOUT:
       process.env.FUNCTIONS_DISCOVERY_TIMEOUT || "60",
   };
   delete env.npm_config_prefix;
+  delete env.USSD_MOMO_API_URL;
   const windows = process.platform === "win32";
   const script = "node functions/test/ussd-demo.js";
   const result = spawnSync(windows ? "npx.cmd" : "npx", [
@@ -116,7 +115,7 @@ function approvedLoanFields(data) {
 }
 
 // What a SACCO admin would do in the web admin: approve every pending loan
-// and confirm every deposit whose Mobile Money prompt went out.
+// and confirm every deposit a member reported (or whose prompt went out).
 async function approveAll() {
   let loans = 0;
   let deposits = 0;
@@ -127,7 +126,9 @@ async function approveAll() {
   }
   for (const doc of (await db.collection("deposits")
       .where("status", "==", "pending").get()).docs) {
-    if (doc.data().paymentStatus !== "prompt_sent") continue;
+    if (!["reported", "prompt_sent"].includes(doc.data().paymentStatus)) {
+      continue;
+    }
     await doc.ref.update({status: "confirmed",
       verifiedAt: FieldValue.serverTimestamp(), verifiedBy: "demo-admin"});
     deposits += 1;
@@ -232,16 +233,6 @@ const relay = http.createServer(async (req, res) => {
   }
 });
 
-// Stands in for the Mobile Money provider: accepts every collection request.
-const gateway = http.createServer(async (req, res) => {
-  const body = JSON.parse(await readBody(req) || "{}");
-  console.log(`[momo] prompt sent to ${body.phoneNumber} ` +
-    `for UGX ${body.amount} (${body.reference})`);
-  res.writeHead(200, {"content-type": "application/json",
-    "x-request-id": `demo-${Date.now()}`});
-  res.end(JSON.stringify({status: "pending"}));
-});
-
 function lanAddresses() {
   return Object.entries(os.networkInterfaces())
       .filter(([name]) => !/^(docker|br-|veth|lo)/.test(name))
@@ -252,8 +243,6 @@ function lanAddresses() {
 
 (async () => {
   await seed();
-  await new Promise((resolve) => gateway.listen(GATEWAY_PORT, "127.0.0.1",
-      resolve));
   await new Promise((resolve) => relay.listen(RELAY_PORT, "0.0.0.0",
       resolve));
   console.log("\nUSSD demo is running.");

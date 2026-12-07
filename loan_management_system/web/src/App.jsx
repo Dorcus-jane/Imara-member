@@ -798,7 +798,7 @@ function DepositTable({ items, compact = false, onConfirm }) {
   return (
     <div className="table-wrap">
       <table><thead><tr><th>Member</th><th>Date</th><th>Channel</th>{onConfirm && <th>Status</th>}<th className="align-right">Amount</th>{onConfirm && <th className="align-right">Action</th>}</tr></thead>
-        <tbody>{items.map((item) => <tr key={item.id}><td><div className="table-member"><div className="avatar avatar-tiny">{item.memberName?.slice(0, 1) || 'M'}</div><div><strong>{item.memberName || 'Member'}</strong><span>{item.memberNo || '—'}</span></div></div></td><td>{formatDate(item.receivedAt || item.createdAt, compact ? { day: 'numeric', month: 'short' } : { dateStyle: 'medium' })}</td><td><span className={`channel-pill ${item.method === 'Mobile Money' ? 'channel-mobile' : item.method === 'Till' ? 'channel-till' : ''}`}>{item.method || 'Other'}</span></td>{onConfirm && <td><DepositStatus deposit={item} /></td>}<td className="align-right amount-cell">{money(item.amount)}</td>{onConfirm && <td className="align-right">{item.status === 'pending' && item.paymentStatus !== 'failed' ? <button className="button button-approve" onClick={() => onConfirm(item)}>Confirm</button> : '—'}</td>}</tr>)}</tbody>
+        <tbody>{items.map((item) => <tr key={item.id}><td><div className="table-member"><div className="avatar avatar-tiny">{item.memberName?.slice(0, 1) || 'M'}</div><div><strong>{item.memberName || 'Member'}</strong><span>{item.memberNo || '—'}</span></div></div></td><td>{formatDate(item.receivedAt || item.createdAt, compact ? { day: 'numeric', month: 'short' } : { dateStyle: 'medium' })}</td><td><span className={`channel-pill ${item.method === 'Mobile Money' ? 'channel-mobile' : item.method === 'Till' ? 'channel-till' : ''}`}>{item.method || 'Other'}</span>{item.reference && <span className="table-reference" title="Reference or transaction ID">{item.reference}</span>}</td>{onConfirm && <td><DepositStatus deposit={item} /></td>}<td className="align-right amount-cell">{money(item.amount)}</td>{onConfirm && <td className="align-right">{item.status === 'pending' && item.paymentStatus !== 'failed' ? <button className="button button-approve" onClick={() => onConfirm(item)}>Confirm</button> : '—'}</td>}</tr>)}</tbody>
       </table>
       {!items.length && <EmptyState icon="deposits" title="No deposits yet" text="Recorded member deposits will appear here." />}
     </div>
@@ -821,6 +821,8 @@ function DepositStatus({ deposit }) {
   if (deposit.status !== 'pending') return <span className="status-pill status-active">Confirmed</span>
   if (deposit.paymentStatus === 'failed') return <span className="status-pill status-rejected">Prompt failed</span>
   if (deposit.paymentStatus === 'prompt_sent') return <span className="status-pill status-pending">Awaiting payment</span>
+  // Reported on USSD: check the transaction ID against the SACCO's records before confirming.
+  if (deposit.paymentStatus === 'reported') return <span className="status-pill status-pending">Reported by member</span>
   return <span className="status-pill status-pending">Pending</span>
 }
 

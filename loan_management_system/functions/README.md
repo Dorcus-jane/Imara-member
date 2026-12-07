@@ -98,6 +98,18 @@ Expo app's development-only "Test USSD" screen). Stop it with Ctrl+C.
    enter the webhook key and the member's phone number, and dial. The first
    session sets the USSD PIN; dial again to use the menu.
 
+## Deposits without a Mobile Money provider (current setup)
+
+While `USSD_MOMO_API_URL` is not set, menu option 2 is "Report a Deposit".
+The member pays the SACCO the usual way (agent, the SACCO's Mobile Money
+number, bank), then enters the amount and the transaction ID from the
+payment message, confirms and enters their PIN. The deposit is saved as
+`status: "pending"`, `paymentStatus: "reported"`, with the transaction ID in
+`reference`. The web admin shows it as "Reported by member" with the
+reference under the channel; an admin checks it against the SACCO's records
+and clicks Confirm. A transaction ID can be reported only once, and a
+reported deposit counts as savings only after it is confirmed.
+
 ## Mobile Money collection
 
 To send a real collection request, configure `USSD_MOMO_API_URL` in the

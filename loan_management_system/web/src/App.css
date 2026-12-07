@@ -140,6 +140,7 @@ tbody tr:hover { background: #fcfdfb; }
 .table-member > div:last-child { display: grid; gap: 2px; }
 .table-member strong { color: #485149; font-size: 9px; font-weight: 600; }
 .table-member span { color: #9ea59d; font-size: 8px; }
+.table-reference { display: block; margin-top: 3px; color: #9ea59d; font-size: 8px; }
 .avatar-tiny { width: 25px; height: 25px; background: #f0f3ed; color: #65806a; font-size: 9px; }
 .align-right { text-align: right; }
 .amount-cell { color: #3f6248; font-weight: 700; }

@@ -174,13 +174,15 @@ async function startStandalone() {
   await check("second request while pending is refused", async () => {
     assert.match(await send("3"), /awaiting approval/);
   });
-  await check("deposit without gateway is marked failed", async () => {
-    assert.match(await send("2*50000*1*5678"),
-        /could not send a Mobile Money prompt/);
+  await check("deposit is reported for the SACCO to confirm", async () => {
+    assert.match(await send("2*50000*MP555001*1*5678"), /sent to the SACCO/);
+    assert.match(await send("2*50000*mp555001*1*5678"), /already reported/);
     const deposits = await db.collection("deposits")
         .where("source", "==", "USSD").get();
     assert.equal(deposits.size, 1);
-    assert.equal(deposits.docs[0].data().paymentStatus, "failed");
+    assert.equal(deposits.docs[0].data().paymentStatus, "reported");
+    assert.equal(deposits.docs[0].data().reference, "MP555001");
+    assert.equal(deposits.docs[0].data().status, "pending");
   });
 
   console.log("Firestore security rules");

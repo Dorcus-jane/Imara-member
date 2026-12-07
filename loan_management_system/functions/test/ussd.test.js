@@ -331,14 +331,62 @@ test("retrying the same session does not duplicate a loan", async () => {
 
 // ---------- Deposits, balances and statements ----------
 
-test("deposit request is recorded as failed without a gateway", async () => {
+test("without a gateway, members report a deposit for the SACCO", async () => {
   await setPin();
+  assert.match((await dial([])).at(0), /2\. Report a Deposit/);
+  const screens = await dial(["2", "50000", "mp12345678", "1", "1234"]);
+  assert.match(screens.at(1), /amount you paid/);
+  assert.match(screens.at(2), /transaction ID/);
+  assert.match(screens.at(3),
+      /UGX 50000\nTransaction ID: MP12345678\n1\. Confirm/);
+  assert.match(screens.at(4), /PIN/);
+  assert.match(screens.at(5),
+      /^END .*UGX 50000 \(ID MP12345678\) was sent to the SACCO/s);
+  const [deposit] = fake.all("deposits");
+  assert.equal(deposit.status, "pending");
+  assert.equal(deposit.paymentStatus, "reported");
+  assert.equal(deposit.reference, "MP12345678");
+  assert.equal(deposit.amount, 50000);
+  assert.equal(deposit.memberId, "m1");
+  assert.equal(deposit.source, "USSD");
+  // Not savings until an admin confirms it.
+  assert.match((await dial(["1", "1234"])).at(-1), /Savings: UGX 0\./);
+});
+
+test("a transaction ID can be reported only once", async () => {
+  await setPin();
+  await dial(["2", "50000", "MP12345678", "1", "1234"]);
+  assert.match((await dial(["2", "70000", "mp12345678", "1", "1234"])).at(-1),
+      /already reported/);
+  assert.equal(fake.all("deposits").length, 1);
+});
+
+test("deposit report: retry, cancel, bad ID and wrong PIN", async () => {
+  await setPin();
+  const sessionId = newSession();
+  await send("2*50000*TX9999*1*1234", {sessionId});
+  assert.match(await send("2*50000*TX9999*1*1234", {sessionId}),
+      /already received/);
+  assert.match((await dial(["2", "50000", "TX0001", "2"])).at(-1),
+      /cancelled/);
+  assert.match((await dial(["2", "50000", "ab"])).at(-1),
+      /Invalid transaction ID/);
+  assert.match((await dial(["2", "50000", "TX0002", "1", "9999"])).at(-1),
+      /Incorrect PIN/);
+  assert.equal(fake.all("deposits").length, 1);
+});
+
+test("a failing gateway marks the deposit failed", async () => {
+  await setPin();
+  process.env.FUNCTIONS_EMULATOR = "true";
+  process.env.USSD_MOMO_API_URL = "http://127.0.0.1:1/collect";
+  process.env.USSD_MOMO_API_TOKEN = "momo-token";
+  assert.match((await dial([])).at(0), /2\. Deposit \(Mobile Money\)/);
   const screens = await dial(["2", "50000", "1", "1234"]);
   assert.match(screens.at(-1), /could not send a Mobile Money prompt/);
   const [deposit] = fake.all("deposits");
   assert.equal(deposit.status, "pending");
   assert.equal(deposit.paymentStatus, "failed");
-  assert.equal(deposit.memberId, "m1");
 });
 
 test("deposit request reaches the Mobile Money gateway", async () => {
@@ -378,6 +426,7 @@ test("deposit request reaches the Mobile Money gateway", async () => {
 
 test("deposit can be cancelled", async () => {
   await setPin();
+  process.env.USSD_MOMO_API_URL = "https://gateway.example/collect";
   assert.match((await dial(["2", "50000", "2"])).at(-1), /cancelled/);
   assert.equal(fake.all("deposits").length, 0);
 });
