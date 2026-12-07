@@ -1,22 +1,34 @@
+# Optional: the admin portal scores loans itself from models/risk_v2.json.
+# This service gives the same answers, for other tools or for checking.
+#   uvicorn api:app --reload
+import json
+from pathlib import Path
+from typing import Optional
+
 from fastapi import FastAPI
 from pydantic import BaseModel
 import joblib, pandas as pd
 from scoring import FEATURES, score_with_reasons
 
+HERE = Path(__file__).resolve().parent
 app = FastAPI(title="ChamaTrust Scoring Service")
-model = joblib.load("models/risk_v1.joblib")
+model = joblib.load(HERE / "models" / "risk_v2.joblib")
+RANGES = json.loads((HERE / "models" / "risk_v2.json").read_text())["ranges"]
 
 class Member(BaseModel):
-    on_time_rate: float
-    tenure_months: int
+    on_time_rate: Optional[float] = None      # None: not recorded
+    tenure_months: float
     past_loans_on_time: int
     past_loans_late: int
     loan_to_savings: float
-    guarantor_cover: float
+    guarantor_cover: Optional[float] = None   # None: not recorded
 
 @app.post("/score")
 def score(m: Member):
-    row = pd.DataFrame([m.model_dump()])[FEATURES]
+    row = pd.DataFrame([m.model_dump()])[FEATURES].astype(float)
+    # Keep inputs inside what the model has seen, as the portal does.
+    for name, (low, high) in RANGES.items():
+        row[name] = row[name].clip(low, high)
     return score_with_reasons(model, row)
 
 from fastapi.responses import HTMLResponse

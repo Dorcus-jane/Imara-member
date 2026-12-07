@@ -1,0 +1,6 @@
+# Versions the v2 model was trained and checked with (train.py --verify).
+scikit-learn==1.9.1
+pandas==3.1.2
+numpy==2.5.5
+joblib==1.6.0
+fastapi==0.165.2

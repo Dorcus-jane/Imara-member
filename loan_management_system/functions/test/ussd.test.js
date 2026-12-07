@@ -465,3 +465,119 @@ test("menu fits on one USSD screen even with a long name", async () => {
   const menu = (await dial([])).at(-1);
   assert.ok(menu.length - 4 <= 160, `${menu.length - 4} characters`);
 });
+
+// ---------- Loan repayment reports (option 6) ----------
+
+function seedActiveLoan(id = "l1", extra = {}) {
+  fake.seed("loans", id, {memberId: "m1", userId: "u1", status: "active",
+    amount: 300000, totalPayable: 330000, outstandingBalance: 330000,
+    approvedAt: fake.timestamp(Date.parse("2026-10-01")),
+    schedule: [], ...extra});
+}
+
+test("members report a loan repayment for the SACCO to confirm", async () => {
+  await setPin();
+  seedActiveLoan();
+  assert.match((await dial([])).at(0), /6\. Repay a Loan/);
+  const screens = await dial(["6", "100000", "mp777001", "1", "1234"]);
+  assert.match(screens.at(1), /amount you paid/);
+  assert.match(screens.at(2), /transaction ID/);
+  assert.match(screens.at(3),
+      /loan repayment of UGX 100000\nTransaction ID: MP777001\n1\. Confirm/);
+  assert.match(screens.at(5),
+      /^END .*UGX 100000 \(ID MP777001\) was sent to the SACCO/s);
+  const [report] = fake.all("repaymentReports");
+  assert.equal(report.status, "pending");
+  assert.equal(report.loanId, "l1");
+  assert.equal(report.amount, 100000);
+  assert.equal(report.reference, "MP777001");
+  assert.equal(report.userId, "u1");
+  // The loan is untouched until an admin confirms the report.
+  assert.equal(fake.get("loans", "l1").outstandingBalance, 330000);
+  assert.equal(fake.all("repayments").length, 0);
+});
+
+test("a repayment goes to the oldest active loan", async () => {
+  await setPin();
+  const at = (iso) => fake.timestamp(Date.parse(iso));
+  seedActiveLoan("newer", {approvedAt: at("2026-11-01")});
+  seedActiveLoan("older", {approvedAt: at("2026-09-01")});
+  seedActiveLoan("done", {status: "repaid",
+    approvedAt: fake.timestamp(Date.parse("2026-01-01"))});
+  await dial(["6", "5000", "TX5000", "1", "1234"]);
+  assert.equal(fake.all("repaymentReports")[0].loanId, "older");
+});
+
+test("repayment report refuses no loan, too much and reused IDs",
+    async () => {
+      await setPin();
+      assert.match((await dial(["6", "1000", "TX1000", "1", "1234"])).at(-1),
+          /no active loan/);
+      seedActiveLoan();
+      assert.match((await dial(["6", "400000", "TX1001", "1", "1234"])).at(-1),
+          /more than your loan balance of UGX 330000/);
+      // An ID already used for a deposit cannot back a repayment, and back.
+      await dial(["2", "20000", "SHARED01", "1", "1234"]);
+      assert.match((await dial(["6", "20000", "shared01", "1", "1234"])).at(-1),
+          /already reported/);
+      await dial(["6", "20000", "TX2002", "1", "1234"]);
+      assert.match((await dial(["2", "20000", "TX2002", "1", "1234"])).at(-1),
+          /already reported/);
+      assert.match((await dial(["6", "1000", "TX3003", "2"])).at(-1),
+          /Repayment report cancelled/);
+      assert.match((await dial(["6", "1000", "TX3003", "1", "9999"])).at(-1),
+          /Incorrect PIN/);
+      assert.equal(fake.all("repaymentReports").length, 1);
+      assert.equal(fake.all("deposits").length, 1);
+    });
+
+test("an ID from a rejected report can be reported again", async () => {
+  await setPin();
+  fake.seed("deposits", "old", {memberId: "m1", reference: "MP900900",
+    amount: 5000, status: "rejected"});
+  assert.match((await dial(["2", "5000", "MP900900", "1", "1234"])).at(-1),
+      /sent to the SACCO/);
+});
+
+test("an ID an admin already recorded as a repayment is refused", async () => {
+  await setPin();
+  seedActiveLoan();
+  fake.seed("repayments", "r1", {memberId: "m1", loanId: "l1",
+    reference: "RC123456", amount: 1000});
+  assert.match((await dial(["6", "1000", "rc123456", "1", "1234"])).at(-1),
+      /already reported/);
+});
+
+test("retrying a repayment session does not duplicate it", async () => {
+  await setPin();
+  seedActiveLoan();
+  const sessionId = newSession();
+  await send("6*1000*TX7777*1*1234", {sessionId});
+  assert.match(await send("6*1000*TX7777*1*1234", {sessionId}),
+      /already received/);
+  assert.equal(fake.all("repaymentReports").length, 1);
+});
+
+// ---------- Admin PIN reset ----------
+
+test("after an admin reset the member sets a new PIN", async () => {
+  await setPin("1234");
+  // What the admin portal writes: the whole document, without the hash.
+  fake.seed("ussdPins", "m1", {resetAt: fake.timestamp(Date.now()),
+    resetBy: "admin1"});
+  const screens = await dial(["4321", "4321"]);
+  assert.match(screens.at(0), /Your PIN was reset by the SACCO/);
+  assert.match(screens.at(-1), /Your USSD PIN is set/);
+  assert.match((await dial(["1", "4321"])).at(-1), /Savings/);
+  assert.match((await dial(["1", "1234"])).at(-1), /Incorrect PIN/);
+});
+
+test("an admin reset also lifts a PIN lock", async () => {
+  await setPin("1234");
+  for (let i = 0; i < 5; i++) await dial(["1", "0000"]);
+  assert.match((await dial(["1", "1234"])).at(-1), /locked/);
+  fake.seed("ussdPins", "m1", {resetAt: fake.timestamp(Date.now()),
+    resetBy: "admin1"});
+  await setPin("2468");
+  assert.match((await dial(["1", "2468"])).at(-1), /Savings/);
+});

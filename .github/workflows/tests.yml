@@ -1,0 +1,97 @@
+# Runs every test suite on each pull request and on each push to main.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ussd-and-sms:
+    name: USSD and SMS service (unit tests, lint)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: loan_management_system/functions
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: loan_management_system/functions/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  emulators:
+    name: End-to-end on the Firebase emulators (with security rules)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: loan_management_system/functions
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: loan_management_system/functions/package-lock.json
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      # A throwaway webhook key for the emulators only.
+      - run: echo "USSD_WEBHOOK_SECRET=$(openssl rand -hex 24)" > .secret.local
+      - run: npm run test:emulator
+      - run: npm run test:standalone
+
+  admin-portal:
+    name: Admin portal (lint, credit-score tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: loan_management_system/web
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: loan_management_system/web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  mobile-app:
+    name: Mobile app (TypeScript)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+
+  credit-score-model:
+    name: ChamaTrust model (export matches the model)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: chamatrust-risk
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: chamatrust-risk/requirements.txt
+      - run: pip install -r requirements.txt
+      - run: python train.py --verify

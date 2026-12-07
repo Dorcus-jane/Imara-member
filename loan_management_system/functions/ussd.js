@@ -10,6 +10,7 @@ const {
 // The logger alone: the whole package adds seconds to every cold start.
 const logger = require("firebase-functions/logger");
 const {defineSecret} = require("firebase-functions/params");
+const {normalizePhone} = require("./phone");
 
 if (getApps().length === 0) {
   initializeApp();
@@ -79,24 +80,6 @@ function hasValidKey(req, secret) {
   }
   const digest = (value) => crypto.createHash("sha256").update(value).digest();
   return crypto.timingSafeEqual(digest(provided), digest(secret));
-}
-
-// Keep in sync with web/src/phone.js (test/phone.test.js checks both).
-function normalizePhone(phoneNumber) {
-  const raw = String(phoneNumber || "").trim();
-  if (!/^\+?[\d\s().-]+$/.test(raw)) {
-    return "";
-  }
-  let digits = raw.replace(/\D/g, "");
-  if (digits.startsWith("00256")) {
-    digits = digits.slice(5);
-  } else if (digits.startsWith("256")) {
-    digits = digits.slice(3);
-  }
-  if (digits.startsWith("0")) {
-    digits = digits.slice(1);
-  }
-  return /^[37]\d{8}$/.test(digits) ? `+256${digits}` : "";
 }
 
 function phoneCandidates(phoneNumber) {
@@ -287,7 +270,8 @@ function menu(name) {
         "2. Deposit (Mobile Money)\n" : "2. Report a Deposit\n") +
       "3. Quick Loan\n" +
       "4. Mini Statement\n" +
-      "5. Change PIN");
+      "5. Change PIN\n" +
+      "6. Repay a Loan");
 }
 
 function firstName(member) {
@@ -493,11 +477,21 @@ function mobileMoneyConfigured() {
   return Boolean(process.env.USSD_MOMO_API_URL);
 }
 
+// A transaction ID may back only one deposit or repayment, whichever way it
+// was recorded. Reports an admin rejected do not count, so a member can
+// report the same payment again once it has arrived.
+async function transactionIdUsed(transaction, transactionId) {
+  const snapshots = await Promise.all(
+      ["deposits", "repaymentReports", "repayments"].map((name) =>
+        transaction.get(db.collection(name)
+            .where("reference", "==", transactionId).limit(5))));
+  return snapshots.some((snapshot) =>
+    snapshot.docs.some((item) => item.data().status !== "rejected"));
+}
+
 async function reportDeposit({sessionId, account, amount, transactionId}) {
   const depositRef = db.collection("deposits")
       .doc(sessionDocumentId(sessionId, account.phone));
-  const sameTransaction = db.collection("deposits")
-      .where("reference", "==", transactionId).limit(1);
   let outcome = "";
 
   await db.runTransaction(async (transaction) => {
@@ -506,7 +500,7 @@ async function reportDeposit({sessionId, account, amount, transactionId}) {
       outcome = "duplicate";
       return;
     }
-    if (!(await transaction.get(sameTransaction)).empty) {
+    if (await transactionIdUsed(transaction, transactionId)) {
       outcome = "used";
       return;
     }
@@ -542,7 +536,100 @@ async function reportDeposit({sessionId, account, amount, transactionId}) {
       "sent to the SACCO. It shows in your balance once confirmed.");
 }
 
-async function handleDepositReport({sessionId, account, inputs}) {
+function outstandingBalance(loan) {
+  const value = [loan.outstandingBalance, loan.totalPayable, loan.amount]
+      .find((item) => item !== undefined && item !== null);
+  return asNumber(value);
+}
+
+// Repayments go to the member's oldest active loan; the admin sees which one
+// when confirming.
+function loanToRepay(loanDocs) {
+  return loanDocs
+      .filter((item) => item.data().status === "active")
+      .sort((a, b) => timestampMillis(a.data().approvedAt) -
+        timestampMillis(b.data().approvedAt))[0];
+}
+
+// Like a deposit report: the member has paid the SACCO the usual way, and an
+// admin confirms the report before it reduces the loan balance.
+async function reportRepayment({sessionId, account, amount, transactionId}) {
+  const reportRef = db.collection("repaymentReports")
+      .doc(sessionDocumentId(sessionId, account.phone));
+  const loansQuery = db.collection("loans")
+      .where("memberId", "==", account.memberId);
+  let outcome = "";
+  let balance = 0;
+
+  await db.runTransaction(async (transaction) => {
+    outcome = "";
+    if ((await transaction.get(reportRef)).exists) {
+      outcome = "duplicate";
+      return;
+    }
+    if (await transactionIdUsed(transaction, transactionId)) {
+      outcome = "used";
+      return;
+    }
+    const loan = loanToRepay((await transaction.get(loansQuery)).docs);
+    if (!loan) {
+      outcome = "no_loan";
+      return;
+    }
+    balance = outstandingBalance(loan.data());
+    if (amount > balance) {
+      outcome = "too_much";
+      return;
+    }
+    transaction.create(reportRef, {
+      userId: account.userId,
+      memberId: account.memberId,
+      memberName: account.member.name || "",
+      memberNo: account.member.memberNo || "",
+      loanId: loan.id,
+      amount,
+      reference: transactionId,
+      phone: account.phone,
+      status: "pending",
+      source: "USSD",
+      createdAt: FieldValue.serverTimestamp(),
+      createdBy: "USSD",
+    });
+    outcome = "created";
+  });
+
+  return {
+    created: end(
+        `Thank you. Your loan repayment of UGX ${amount} ` +
+        `(ID ${transactionId}) was sent to the SACCO. ` +
+        "Your balance updates once confirmed."),
+    duplicate: end("This repayment report was already received."),
+    used: end(
+        "This transaction ID was already reported. " +
+        "Contact your SACCO if this is a mistake."),
+    no_loan: end("You have no active loan to repay."),
+    too_much: end(
+        `Amount is more than your loan balance of UGX ${Math.round(balance)}.` +
+        " Please dial again."),
+  }[outcome];
+}
+
+const REPORTS = {
+  deposit: {
+    label: "deposit",
+    cancelled: "Deposit report cancelled.",
+    save: reportDeposit,
+  },
+  repayment: {
+    label: "loan repayment",
+    cancelled: "Repayment report cancelled.",
+    save: reportRepayment,
+  },
+};
+
+// Screens: amount, transaction ID, confirm, PIN. inputs[0] is the menu option.
+async function handlePaymentReport({sessionId, account, inputs, kind}) {
+  const report = REPORTS[kind];
   if (inputs.length === 1) {
     return continueSession("Enter the amount you paid in UGX:");
   }
@@ -560,12 +647,12 @@ async function handleDepositReport({sessionId, account, inputs}) {
   }
   if (inputs.length === 3) {
     return continueSession(
-        `Report deposit of UGX ${amount}\nTransaction ID: ${transactionId}\n` +
-        "1. Confirm\n2. Cancel");
+        `Report ${report.label} of UGX ${amount}\n` +
+        `Transaction ID: ${transactionId}\n1. Confirm\n2. Cancel`);
   }
   if (inputs.length === 4 && /^[12]$/.test(inputs[3])) {
     return inputs[3] === "2" ?
-      end("Deposit report cancelled.") :
+      end(report.cancelled) :
       continueSession("Enter your 4-digit USSD PIN to confirm:");
   }
   if (inputs.length !== 5 || inputs[3] !== "1" || !pinIsValid(inputs[4])) {
@@ -575,7 +662,7 @@ async function handleDepositReport({sessionId, account, inputs}) {
   if (verified !== "valid") {
     return pinFailure(verified);
   }
-  return reportDeposit({sessionId, account, amount, transactionId});
+  return report.save({sessionId, account, amount, transactionId});
 }
 
 // Eligibility is re-checked inside the transaction that creates the loan, and
@@ -691,8 +778,11 @@ async function handleSession({sessionId, phoneNumber, text}) {
   const pinSnapshot = await pinRef(memberId).get();
   if (!pinSnapshot.exists || !pinSnapshot.data().pinHash) {
     if (inputs.length === 0) {
+      // An admin reset replaces the PIN document with only resetAt/resetBy.
+      const heading = pinSnapshot.exists && pinSnapshot.data().resetAt ?
+        "Your PIN was reset by the SACCO." : "First-Time PIN Setup";
       return continueSession(
-          `${SACCO_NAME}: First-Time PIN Setup\nEnter a new 4-digit USSD PIN:`);
+          `${SACCO_NAME}: ${heading}\nEnter a new 4-digit USSD PIN:`);
     }
     if (inputs.length === 1 && pinIsValid(inputs[0])) {
       return continueSession("Confirm your new 4-digit USSD PIN:");
@@ -735,7 +825,7 @@ async function handleSession({sessionId, phoneNumber, text}) {
 
   if (option === "2") {
     if (!mobileMoneyConfigured()) {
-      return handleDepositReport({sessionId, account, inputs});
+      return handlePaymentReport({sessionId, account, inputs, kind: "deposit"});
     }
     if (inputs.length === 1) {
       return continueSession("Enter deposit amount in UGX:");
@@ -855,6 +945,10 @@ async function handleSession({sessionId, phoneNumber, text}) {
     return verified === "valid" ?
       end("Your USSD PIN has been updated successfully.") :
       pinFailure(verified);
+  }
+
+  if (option === "6") {
+    return handlePaymentReport({sessionId, account, inputs, kind: "repayment"});
   }
 
   return end("Invalid menu selection. Please dial again.");

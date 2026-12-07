@@ -1,0 +1,428 @@
+{
+ "name": "ChamaTrust",
+ "version": "2",
+ "trainedAt": "2026-12-07",
+ "trainingData": {
+  "source": "generated",
+  "rows": 5000,
+  "defaultRate": 0.257
+ },
+ "features": [
+  "on_time_rate",
+  "tenure_months",
+  "past_loans_on_time",
+  "past_loans_late",
+  "loan_to_savings",
+  "guarantor_cover"
+ ],
+ "medians": [
+  0.747,
+  30.0,
+  2.0,
+  0.0,
+  1.77,
+  0.25
+ ],
+ "means": [
+  0.7437038,
+  30.2706,
+  1.8182,
+  0.4528,
+  1.7618479999999996,
+  0.3437
+ ],
+ "scales": [
+  0.13661548106111546,
+  17.321263684847015,
+  1.47863070440188,
+  0.7049625238266216,
+  0.7278761054575154,
+  0.3697570959427283
+ ],
+ "coefficients": [
+  -0.5743067531526322,
+  -0.20024894847062394,
+  -0.06864758929332204,
+  0.3684309892591712,
+  0.4421345151211829,
+  -0.2802770226853413
+ ],
+ "intercept": -1.2423796381611834,
+ "ranges": {
+  "on_time_rate": [
+   0.2,
+   1.0
+  ],
+  "tenure_months": [
+   1.0,
+   60.0
+  ],
+  "past_loans_on_time": [
+   0.0,
+   10.0
+  ],
+  "past_loans_late": [
+   0.0,
+   5.0
+  ],
+  "loan_to_savings": [
+   0.5,
+   3.0
+  ],
+  "guarantor_cover": [
+   0.0,
+   1.0
+  ]
+ },
+ "reviewThreshold": 0.3,
+ "metrics": {
+  "C": 0.01,
+  "cvAuc": 0.7658,
+  "testAuc": 0.7157,
+  "testBrier": 0.1674,
+  "gradientBoostingCvAuc": 0.7196,
+  "flaggedShare": 0.34,
+  "defaultsCaught": 0.572,
+  "flaggedThatDefaulted": 0.432,
+  "calibration": [
+   {
+    "predicted": 0.079,
+    "actual": 0.1,
+    "loans": 200
+   },
+   {
+    "predicted": 0.147,
+    "actual": 0.18,
+    "loans": 200
+   },
+   {
+    "predicted": 0.219,
+    "actual": 0.185,
+    "loans": 200
+   },
+   {
+    "predicted": 0.326,
+    "actual": 0.28,
+    "loans": 200
+   },
+   {
+    "predicted": 0.525,
+    "actual": 0.54,
+    "loans": 200
+   }
+  ],
+  "fairness": {
+   "gender": {
+    "F": {
+     "avg_score": 73.673,
+     "actual_default": 0.237,
+     "flagged": 0.339
+    },
+    "M": {
+     "avg_score": 74.53,
+     "actual_default": 0.279,
+     "flagged": 0.341
+    }
+   },
+   "region": {
+    "Central": {
+     "avg_score": 73.595,
+     "actual_default": 0.266,
+     "flagged": 0.365
+    },
+    "Eastern": {
+     "avg_score": 75.197,
+     "actual_default": 0.238,
+     "flagged": 0.317
+    },
+    "Northern": {
+     "avg_score": 73.616,
+     "actual_default": 0.255,
+     "flagged": 0.324
+    },
+    "Western": {
+     "avg_score": 73.907,
+     "actual_default": 0.269,
+     "flagged": 0.354
+    }
+   }
+  }
+ },
+ "checks": [
+  {
+   "input": {
+    "on_time_rate": 0.544,
+    "tenure_months": 18.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.77,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.27069191482106
+  },
+  {
+   "input": {
+    "on_time_rate": 0.793,
+    "tenure_months": 32.0,
+    "past_loans_on_time": 2.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 1.55,
+    "guarantor_cover": 1.0
+   },
+   "probability": 0.08779576131233383
+  },
+  {
+   "input": {
+    "on_time_rate": 0.51,
+    "tenure_months": 29.0,
+    "past_loans_on_time": 0.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.3,
+    "guarantor_cover": 0.5
+   },
+   "probability": 0.452875390325995
+  },
+  {
+   "input": {
+    "on_time_rate": 0.949,
+    "tenure_months": 27.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 1.83,
+    "guarantor_cover": 0.0
+   },
+   "probability": 0.12299900683648296
+  },
+  {
+   "input": {
+    "on_time_rate": 0.678,
+    "tenure_months": 13.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.37,
+    "guarantor_cover": 0.0
+   },
+   "probability": 0.41696816410708565
+  },
+  {
+   "input": {
+    "on_time_rate": 0.604,
+    "tenure_months": 45.0,
+    "past_loans_on_time": 2.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.89,
+    "guarantor_cover": 1.0
+   },
+   "probability": 0.10933763753148132
+  },
+  {
+   "input": {
+    "on_time_rate": 0.869,
+    "tenure_months": 29.0,
+    "past_loans_on_time": 5.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.38,
+    "guarantor_cover": 0.5
+   },
+   "probability": 0.132185882704257
+  },
+  {
+   "input": {
+    "on_time_rate": null,
+    "tenure_months": 54.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.56,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.23624455018679602
+  },
+  {
+   "input": {
+    "on_time_rate": 0.495,
+    "tenure_months": 35.0,
+    "past_loans_on_time": 0.0,
+    "past_loans_late": 2.0,
+    "loan_to_savings": 2.4,
+    "guarantor_cover": 0.0
+   },
+   "probability": 0.7840840442446478
+  },
+  {
+   "input": {
+    "on_time_rate": 0.884,
+    "tenure_months": 43.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.51,
+    "guarantor_cover": 0.5
+   },
+   "probability": 0.04492188371943676
+  },
+  {
+   "input": {
+    "on_time_rate": 0.622,
+    "tenure_months": 24.0,
+    "past_loans_on_time": 2.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.83,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.19807669764697525
+  },
+  {
+   "input": {
+    "on_time_rate": 0.578,
+    "tenure_months": 36.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.62,
+    "guarantor_cover": 0.5
+   },
+   "probability": 0.16482514421156924
+  },
+  {
+   "input": {
+    "on_time_rate": 0.908,
+    "tenure_months": 52.0,
+    "past_loans_on_time": 0.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 1.33,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.07393302563133722
+  },
+  {
+   "input": {
+    "on_time_rate": 0.544,
+    "tenure_months": 27.0,
+    "past_loans_on_time": 2.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 1.15,
+    "guarantor_cover": 0.5
+   },
+   "probability": 0.24969001133269578
+  },
+  {
+   "input": {
+    "on_time_rate": 1.0,
+    "tenure_months": 4.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.84,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.18409860978655837
+  },
+  {
+   "input": {
+    "on_time_rate": 0.632,
+    "tenure_months": 4.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.96,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.5327219501684644
+  },
+  {
+   "input": {
+    "on_time_rate": 0.556,
+    "tenure_months": 48.0,
+    "past_loans_on_time": 2.0,
+    "past_loans_late": 1.0,
+    "loan_to_savings": 2.92,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.5971942868299986
+  },
+  {
+   "input": {
+    "on_time_rate": 0.768,
+    "tenure_months": 47.0,
+    "past_loans_on_time": 2.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.74,
+    "guarantor_cover": 1.0
+   },
+   "probability": 0.15625969364498482
+  },
+  {
+   "input": {
+    "on_time_rate": 0.911,
+    "tenure_months": 28.0,
+    "past_loans_on_time": 6.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.66,
+    "guarantor_cover": 0.5
+   },
+   "probability": 0.04156769141661639
+  },
+  {
+   "input": {
+    "on_time_rate": 0.796,
+    "tenure_months": 8.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 2.3,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.2678616011716046
+  },
+  {
+   "input": {
+    "on_time_rate": 0.706,
+    "tenure_months": 45.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 1.0,
+    "loan_to_savings": 1.41,
+    "guarantor_cover": 0.0
+   },
+   "probability": 0.2924746098655916
+  },
+  {
+   "input": {
+    "on_time_rate": 0.843,
+    "tenure_months": 6.0,
+    "past_loans_on_time": 3.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 0.98,
+    "guarantor_cover": 0.0
+   },
+   "probability": 0.1318021203656773
+  },
+  {
+   "input": {
+    "on_time_rate": 0.682,
+    "tenure_months": 23.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 1.0,
+    "loan_to_savings": 2.51,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.4876296653820264
+  },
+  {
+   "input": {
+    "on_time_rate": 1.0,
+    "tenure_months": 10.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 1.42,
+    "guarantor_cover": 0.25
+   },
+   "probability": 0.081604835708854
+  },
+  {
+   "input": {
+    "on_time_rate": 1.0,
+    "tenure_months": 32.0,
+    "past_loans_on_time": 1.0,
+    "past_loans_late": 0.0,
+    "loan_to_savings": 1.57,
+    "guarantor_cover": 0.0
+   },
+   "probability": 0.08359589267836708
+  }
+ ]
+}

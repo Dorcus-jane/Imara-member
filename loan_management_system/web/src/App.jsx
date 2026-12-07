@@ -14,9 +14,12 @@ import {
   query,
   runTransaction,
   serverTimestamp,
+  setDoc,
+  updateDoc,
 } from 'firebase/firestore'
 import { auth, db } from './firebase'
 import { normalizePhone } from './phone'
+import { FEATURE_LABELS, MODEL, scoreLoan, trainingCsv } from './risk/chamatrust'
 import './App.css'
 
 const money = (amount = 0) =>
@@ -39,6 +42,12 @@ const formatDate = (value, options = { dateStyle: 'medium' }) => {
 }
 
 const today = () => new Date().toISOString().slice(0, 10)
+
+// The SMS service runs with the USSD service on Vercel (functions/notify.js).
+const NOTIFY_URL = import.meta.env.VITE_NOTIFY_URL || 'https://imara-ussd.vercel.app/api/notify'
+
+const isConfirmedDeposit = (deposit) => deposit.status !== 'pending' && deposit.status !== 'rejected'
+const outstandingOf = (loan) => Number(loan.outstandingBalance ?? loan.totalPayable ?? loan.amount ?? 0)
 
 function Icon({ name, size = 18 }) {
   const paths = {
@@ -227,12 +236,13 @@ function DepositDialog({ members, onClose, onSave, busy }) {
 }
 
 function LoanDialog({ members, onClose, onSave, busy }) {
-  const [form, setForm] = useState({ memberId: '', amount: '', annualRate: '12', termMonths: '12', purpose: '' })
+  const [form, setForm] = useState({ memberId: '', amount: '', annualRate: '12', termMonths: '12', purpose: '', guarantorCover: '' })
   const change = (key) => (e) => setForm((old) => ({ ...old, [key]: e.target.value }))
   const submit = (e) => {
     e.preventDefault()
     const member = members.find((item) => item.id === form.memberId)
-    onSave({ ...form, amount: Number(form.amount), annualRate: Number(form.annualRate), termMonths: Number(form.termMonths), memberName: member?.name || '', memberNo: member?.memberNo || '' })
+    const { guarantorCover, ...rest } = form
+    onSave({ ...rest, amount: Number(form.amount), annualRate: Number(form.annualRate), termMonths: Number(form.termMonths), memberName: member?.name || '', memberNo: member?.memberNo || '', ...(guarantorCover !== '' && { guarantorCover: Number(guarantorCover) }) })
   }
   return (
     <Modal title="New loan application" onClose={onClose}>
@@ -244,6 +254,7 @@ function LoanDialog({ members, onClose, onSave, busy }) {
           <Field label="Term (months)"><input type="number" min="1" max="60" step="1" value={form.termMonths} onChange={change('termMonths')} required /></Field>
         </div>
         <Field label="Purpose"><textarea value={form.purpose} onChange={change('purpose')} required maxLength={250} rows="3" placeholder="Briefly describe the purpose of this loan" /></Field>
+        <Field label="Guarantor cover (UGX, optional)"><input type="number" min="0" step="1" value={form.guarantorCover} onChange={change('guarantorCover')} placeholder="Amount guarantors pledge; used in the credit score" /></Field>
         <p className="form-hint">Interest schedule is calculated on a reducing balance and created when the application is approved.</p>
         <div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={busy || !members.length}>{busy ? 'Submitting…' : 'Submit application'}</button></div>
       </form>
@@ -294,8 +305,62 @@ function LoanDetails({ loan, repayments, onClose }) {
   )
 }
 
+function MemberEditDialog({ member, onClose, onSave, busy, error }) {
+  const [form, setForm] = useState({ phone: member.phone || '', loanLimit: String(member.loanLimit ?? 0), kycStatus: member.kycStatus === 'verified' ? 'verified' : 'pending' })
+  const change = (key) => (e) => setForm((old) => ({ ...old, [key]: e.target.value }))
+  const submit = (e) => {
+    e.preventDefault()
+    onSave(member, { ...form, phone: form.phone.trim(), loanLimit: Number(form.loanLimit) })
+  }
+  return (
+    <Modal title={`Edit ${member.name}`} onClose={onClose}>
+      <form className="modal-form" onSubmit={submit}>
+        <div className="repayment-summary"><span>Member number</span><strong>{member.memberNo}</strong><span>Email</span><strong>{member.email || '—'}</strong></div>
+        <p className="form-hint">The email and member number link the member's mobile app account, so they can't be changed here.</p>
+        <Field label="Mobile number (used for USSD and SMS)"><input type="tel" value={form.phone} onChange={change('phone')} required maxLength={24} placeholder="e.g. 0712 345 678" /></Field>
+        <Field label="Loan limit (UGX)"><input type="number" min="0" step="1" value={form.loanLimit} onChange={change('loanLimit')} required /></Field>
+        <Field label="KYC status"><select value={form.kycStatus} onChange={change('kycStatus')}><option value="pending">Pending verification</option><option value="verified">Verified</option></select></Field>
+        {error && <div className="alert alert-error">{error}</div>}
+        <div className="modal-actions"><button type="button" className="button button-quiet" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button></div>
+      </form>
+    </Modal>
+  )
+}
+
+const formatInput = (name, value) => {
+  if (name === 'on_time_rate' || name === 'guarantor_cover') return `${Math.round(value * 100)}%`
+  if (name === 'loan_to_savings') return `${value.toFixed(1)}×`
+  if (name === 'tenure_months') return value.toFixed(1)
+  return String(Math.round(value))
+}
+
+function RiskDialog({ loan, risk, onClose }) {
+  const data = MODEL.trainingData
+  return (
+    <Modal title={`${loan.memberName} · ChamaTrust credit score`} onClose={onClose} wide>
+      <div className="risk-summary">
+        <strong className={`risk-score ${risk.review ? 'risk-review' : ''}`}>{risk.score}<small>/100</small></strong>
+        <div>
+          <span className={`status-pill ${risk.review ? 'status-rejected' : 'status-active'}`}>{risk.review ? 'Review closely' : 'No concerns flagged'}</span>
+          <p>Estimated chance of default (an instalment over 90 days late): <strong>{Math.round(risk.probability * 100)}%</strong>. Loan of {money(loan.amount)} requested {formatDate(loan.createdAt)}.</p>
+        </div>
+      </div>
+      <div className="risk-reasons">
+        <div><h3 className="subsection-title">Helps</h3>{risk.strengths.length ? <ul>{risk.strengths.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="form-hint">Nothing stands out.</p>}</div>
+        <div><h3 className="subsection-title">Concerns</h3>{risk.concerns.length ? <ul>{risk.concerns.map((item) => <li key={item}>{item}</li>)}</ul> : <p className="form-hint">Nothing stands out.</p>}</div>
+      </div>
+      <div className="table-wrap"><table><thead><tr><th>Input (from IMARA records on the request date)</th><th>Value used</th><th>Note</th></tr></thead>
+        <tbody>{risk.parts.map((part) => <tr key={part.name}><td>{FEATURE_LABELS[part.name]}</td><td>{formatInput(part.name, part.value)}</td><td>{!part.known ? 'Not recorded: the average member value is used' : part.capped ? 'Outside what the model has seen: capped' : ''}</td></tr>)}</tbody>
+      </table></div>
+      <p className="form-hint">ChamaTrust v{MODEL.version}, trained {MODEL.trainedAt} on {data.rows.toLocaleString()} {data.source === 'generated' ? 'generated (made-up) loans, until enough real IMARA loans have finished to retrain it' : 'finished IMARA loans'}. Accuracy on loans it had not seen: AUC {MODEL.metrics.testAuc} (0.5 is guessing, 1 is perfect). Advisory only: the SACCO makes the decision.</p>
+      <div className="modal-actions"><button className="button button-quiet" onClick={onClose}>Close</button></div>
+    </Modal>
+  )
+}
+
 const navItems = [
   { id: 'overview', label: 'Overview', icon: 'overview' },
+  { id: 'members', label: 'Members', icon: 'users' },
   { id: 'deposits', label: 'Deposits', icon: 'deposits' },
   { id: 'loans', label: 'Loan management', icon: 'loans' },
   { id: 'users', label: 'User accounts', icon: 'users' },
@@ -312,6 +377,9 @@ function App() {
   const [deposits, setDeposits] = useState([])
   const [loans, setLoans] = useState([])
   const [repayments, setRepayments] = useState([])
+  const [repaymentReports, setRepaymentReports] = useState([])
+  const [editingMember, setEditingMember] = useState(null)
+  const [riskLoan, setRiskLoan] = useState(null)
   const [dataError, setDataError] = useState('')
   const [actionError, setActionError] = useState('')
   const [toast, setToast] = useState('')
@@ -350,6 +418,7 @@ function App() {
       ['deposits', setDeposits],
       ['loans', setLoans],
       ['repayments', setRepayments],
+      ['repaymentReports', setRepaymentReports],
     ]
     sources.forEach(([name, setter]) => {
       unsubscribe.push(onSnapshot(query(collection(db, name), orderBy('createdAt', 'desc')), (snapshot) => {
@@ -371,6 +440,15 @@ function App() {
   const outstandingTotal = useMemo(() => activeLoans.reduce((sum, loan) => sum + Number(loan.outstandingBalance ?? loan.amount ?? 0), 0), [activeLoans])
   const pendingLoans = useMemo(() => loans.filter((loan) => loan.status === 'pending'), [loans])
   const memberById = useMemo(() => new Map(members.map((member) => [member.id, member])), [members])
+  const pendingReports = useMemo(() => repaymentReports.filter((item) => item.status === 'pending'), [repaymentReports])
+  const pendingDeposits = useMemo(() => deposits.filter((item) => item.status === 'pending' && item.paymentStatus !== 'failed'), [deposits])
+  const loanById = useMemo(() => new Map(loans.map((loan) => [loan.id, loan])), [loans])
+  const creditScores = useMemo(() => new Map(loans.map((loan) => [loan.id, scoreLoan({ loan, member: memberById.get(loan.memberId), deposits, loans, repayments })])), [loans, memberById, deposits, repayments])
+  const memberSummaries = useMemo(() => new Map(members.map((member) => [member.id, {
+    savings: deposits.filter((item) => item.memberId === member.id && isConfirmedDeposit(item)).reduce((sum, item) => sum + Number(item.amount || 0), 0),
+    loanBalance: loans.filter((loan) => loan.memberId === member.id && loan.status === 'active').reduce((sum, loan) => sum + outstandingOf(loan), 0),
+    appAccount: memberUsers.some((account) => account.memberId === member.id),
+  }])), [members, deposits, loans, memberUsers])
 
   const showError = (error) => {
     setActionError(error?.message || 'Something went wrong. Please try again.')
@@ -493,8 +571,46 @@ function App() {
           reviewedBy: user.uid,
         })
       })
-      setToast(decision === 'active' ? 'Loan approved and repayment schedule created.' : 'Loan application rejected.')
+      const smsNote = await notifyLoanDecision(loan.id)
+      setToast(`${decision === 'active' ? 'Loan approved and repayment schedule created.' : 'Loan application rejected.'} ${smsNote}`)
     } catch (error) { showError(error) }
+  }
+
+  // Inside a transaction, after its reads: pays instalments oldest first and
+  // records the repayment.
+  const applyRepayment = (transaction, loanRef, snapshot, amount, fields) => {
+    if (!snapshot.exists()) throw new Error('Loan could not be found.')
+    const data = snapshot.data()
+    const outstanding = outstandingOf(data)
+    if (data.status !== 'active') throw new Error('This loan is not active.')
+    if (!(amount > 0) || amount > outstanding) throw new Error('Repayment must be greater than zero and no more than the outstanding balance.')
+    let unapplied = amount
+    const schedule = (data.schedule || []).map((item) => {
+      const remaining = Math.max(0, item.payment - (item.paid || 0))
+      const applied = Math.min(remaining, unapplied)
+      unapplied -= applied
+      return { ...item, paid: (item.paid || 0) + applied }
+    })
+    const nextOutstanding = Math.max(0, outstanding - amount)
+    transaction.update(loanRef, {
+      schedule,
+      outstandingBalance: nextOutstanding,
+      status: nextOutstanding === 0 ? 'repaid' : 'active',
+      lastRepaymentAt: serverTimestamp(),
+    })
+    const repaymentRef = doc(collection(db, 'repayments'))
+    transaction.set(repaymentRef, {
+      loanId: loanRef.id,
+      userId: data.userId || null,
+      memberId: data.memberId,
+      memberName: data.memberName,
+      memberNo: data.memberNo,
+      amount,
+      createdAt: serverTimestamp(),
+      createdBy: user.uid,
+      ...fields,
+    })
+    return repaymentRef
   }
 
   const saveRepayment = async ({ loan, amount, reference }) => {
@@ -502,42 +618,94 @@ function App() {
     setActionError('')
     try {
       const loanRef = doc(db, 'loans', loan.id)
-      const repaymentRef = doc(collection(db, 'repayments'))
       await runTransaction(db, async (transaction) => {
-        const snapshot = await transaction.get(loanRef)
-        if (!snapshot.exists()) throw new Error('Loan could not be found.')
-        const data = snapshot.data()
-        const outstanding = Number(data.outstandingBalance ?? data.totalPayable ?? data.amount)
-        if (data.status !== 'active') throw new Error('This loan is not active.')
-        if (!(amount > 0) || amount > outstanding) throw new Error('Repayment must be greater than zero and no more than the outstanding balance.')
-        let unapplied = amount
-        const schedule = (data.schedule || []).map((item) => {
-          const remaining = Math.max(0, item.payment - (item.paid || 0))
-          const applied = Math.min(remaining, unapplied)
-          unapplied -= applied
-          return { ...item, paid: (item.paid || 0) + applied }
-        })
-        const nextOutstanding = Math.max(0, outstanding - amount)
-        transaction.update(loanRef, {
-          schedule,
-          outstandingBalance: nextOutstanding,
-          status: nextOutstanding === 0 ? 'repaid' : 'active',
-          lastRepaymentAt: serverTimestamp(),
-        })
-        transaction.set(repaymentRef, {
-          loanId: loan.id,
-          userId: data.userId || null,
-          memberId: data.memberId,
-          memberName: data.memberName,
-          memberNo: data.memberNo,
-          amount,
-          reference,
-          createdAt: serverTimestamp(),
-          createdBy: user.uid,
-        })
+        applyRepayment(transaction, loanRef, await transaction.get(loanRef), amount, { reference })
       })
       finishAction('Repayment recorded and loan balance updated.')
     } catch (error) { showError(error) }
+  }
+
+  // Repayments members reported on USSD (option 6).
+  const decideRepaymentReport = async (report, confirm) => {
+    const question = confirm
+      ? `Confirm the ${money(report.amount)} repayment from ${report.memberName} (transaction ID ${report.reference})? Check the ID against the SACCO's records first.`
+      : `Reject the ${money(report.amount)} repayment reported by ${report.memberName} (transaction ID ${report.reference})? The loan balance will not change.`
+    if (!window.confirm(question)) return
+    setActionError('')
+    try {
+      const reportRef = doc(db, 'repaymentReports', report.id)
+      const loanRef = doc(db, 'loans', report.loanId)
+      await runTransaction(db, async (transaction) => {
+        const snapshot = await transaction.get(reportRef)
+        if (!snapshot.exists() || snapshot.data().status !== 'pending') throw new Error('This repayment report is no longer pending.')
+        const review = { reviewedAt: serverTimestamp(), reviewedBy: user.uid }
+        if (!confirm) {
+          transaction.update(reportRef, { status: 'rejected', ...review })
+          return
+        }
+        const loanSnapshot = await transaction.get(loanRef)
+        const { amount, reference } = snapshot.data()
+        const repaymentRef = applyRepayment(transaction, loanRef, loanSnapshot, amount, { reference, source: 'USSD', reportId: report.id })
+        transaction.update(reportRef, { status: 'confirmed', repaymentId: repaymentRef.id, ...review })
+      })
+      setToast(confirm ? 'Repayment confirmed and loan balance updated.' : 'Repayment report rejected.')
+    } catch (error) { showError(error) }
+  }
+
+  const updateMember = async (member, form) => {
+    setBusy(true)
+    setActionError('')
+    try {
+      const phone = normalizePhone(form.phone)
+      if (!phone) throw new Error('Enter a valid Ugandan phone number, e.g. 0712 345 678.')
+      if (members.some((item) => item.id !== member.id && normalizePhone(item.phone) === phone)) {
+        throw new Error('That phone number is already linked to another member.')
+      }
+      if (!Number.isSafeInteger(form.loanLimit) || form.loanLimit < 0) throw new Error('The loan limit must be a whole number, 0 or more.')
+      await updateDoc(doc(db, 'members', member.id), { phone, loanLimit: form.loanLimit, kycStatus: form.kycStatus, updatedAt: serverTimestamp(), updatedBy: user.uid })
+      setEditingMember(null)
+      finishAction(`${member.name}'s details were updated.`)
+    } catch (error) { showError(error) }
+  }
+
+  // Replaces the PIN record with who reset it and when (firestore.rules allows
+  // nothing else). The member chooses a new PIN on their next dial.
+  const resetPin = async (member) => {
+    if (!window.confirm(`Reset the USSD PIN for ${member.name}?\n\nOnly do this after confirming you are speaking to the member. The next person to dial from ${member.phone} will choose the new PIN.`)) return
+    setActionError('')
+    try {
+      await setDoc(doc(db, 'ussdPins', member.id), { resetAt: serverTimestamp(), resetBy: user.uid })
+      setToast(`USSD PIN reset. ${member.name} sets a new PIN on their next dial.`)
+    } catch (error) { showError(error) }
+  }
+
+  // Texts the member about a loan decision. The decision is already saved, so
+  // a failure here is only reported.
+  const notifyLoanDecision = async (loanId) => {
+    try {
+      const response = await fetch(NOTIFY_URL, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${await user.getIdToken()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'loan_decision', loanId }),
+      })
+      const result = await response.json().catch(() => ({}))
+      if (result.status === 'sent') return 'SMS sent to the member.'
+      if (result.status === 'skipped') return `No SMS sent: ${result.detail}.`
+      return `SMS not sent: ${result.detail || result.error || `error ${response.status}`}.`
+    } catch {
+      return 'SMS not sent: the SMS service could not be reached.'
+    }
+  }
+
+  const exportTrainingData = () => {
+    const { csv, rows, defaults } = trainingCsv({ members, deposits, loans, repayments })
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `chamatrust-loans-${today()}.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+    setToast(`Exported ${rows} finished loans (${defaults} defaulted), without names. Retraining needs at least 200 loans and 20 defaults.`)
   }
 
   const filteredDeposits = deposits.filter((item) => {
@@ -571,7 +739,8 @@ function App() {
     if (!selectedMemberId) return null
     const member = memberById.get(selectedMemberId)
     if (!member) return null
-    const memberDeposits = deposits.filter((item) => item.memberId === member.id)
+    // Reported or rejected deposits are not savings.
+    const memberDeposits = deposits.filter((item) => item.memberId === member.id && isConfirmedDeposit(item))
     const memberLoans = loans.filter((item) => item.memberId === member.id)
     const memberRepayments = repayments.filter((item) => item.memberId === member.id)
     const rows = [
@@ -627,6 +796,19 @@ function App() {
       setToast('Deposit confirmed and added to savings.')
     } catch (error) { showError(error) }
   }
+  const rejectDeposit = async (deposit) => {
+    if (!window.confirm(`Reject the ${money(deposit.amount)} deposit for ${deposit.memberName}${deposit.reference ? ` (transaction ID ${deposit.reference})` : ''}? It will not count as savings.`)) return
+    setActionError('')
+    try {
+      const depositRef = doc(db, 'deposits', deposit.id)
+      await runTransaction(db, async (transaction) => {
+        const snapshot = await transaction.get(depositRef)
+        if (!snapshot.exists() || snapshot.data().status !== 'pending') throw new Error('This deposit is no longer pending.')
+        transaction.update(depositRef, { status: 'rejected', reviewedAt: serverTimestamp(), reviewedBy: user.uid })
+      })
+      setToast('Deposit rejected.')
+    } catch (error) { showError(error) }
+  }
   const pageTitle = navItems.find((item) => item.id === activePage)?.label || 'Overview'
 
   if (authLoading) return <div className="loading-screen"><Brand /><span className="spinner" />Connecting securely…</div>
@@ -655,7 +837,7 @@ function App() {
         <nav className="side-nav" aria-label="Main navigation">
           {navItems.map((item) => (
             <button key={item.id} className={`nav-item ${activePage === item.id ? 'nav-active' : ''}`} onClick={() => { setActivePage(item.id); setMobileNav(false); setSearch('') }}>
-              <Icon name={item.icon} /><span>{item.label}</span>{item.id === 'loans' && pendingLoans.length > 0 && <b className="nav-count">{pendingLoans.length}</b>}
+              <Icon name={item.icon} /><span>{item.label}</span>{item.id === 'loans' && pendingLoans.length + pendingReports.length > 0 && <b className="nav-count">{pendingLoans.length + pendingReports.length}</b>}{item.id === 'deposits' && pendingDeposits.length > 0 && <b className="nav-count">{pendingDeposits.length}</b>}
             </button>
           ))}
         </nav>
@@ -707,16 +889,66 @@ function App() {
           {activePage === 'deposits' && (
             <>
               <PageHeading eyebrow="MONEY IN" title="Deposits" description="Mobile money, till and other member contributions." action={<button className="button button-primary" onClick={() => openNewModal('deposit')}><Icon name="plus" /> Record deposit</button>} />
-              <div className="stat-grid stat-grid-small"><StatCard label="Total savings" value={money(savingTotal)} note="All recorded deposits" icon="deposits" tone="green" /><StatCard label="Deposits recorded" value={String(deposits.length)} note="Across all channels" icon="calendar" tone="blue" /><StatCard label="Mobile money" value={money(deposits.filter((d) => d.method === 'Mobile Money').reduce((sum, d) => sum + Number(d.amount || 0), 0))} note="Total mobile deposits" icon="phone" tone="purple" /></div>
-              <section className="panel table-panel"><div className="panel-heading panel-heading-wrap"><div><h2>Deposit log</h2><p>Live ledger · updates as transactions are recorded</p></div><div className="table-controls"><div className="search-box"><Icon name="search" size={16} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search member or reference" aria-label="Search deposits" /></div><select className="filter-select" value={depositFilter} onChange={(e) => setDepositFilter(e.target.value)} aria-label="Filter by payment channel"><option>All channels</option><option>Mobile Money</option><option>Till</option><option>Bank transfer</option><option>Cash</option></select></div></div><DepositTable items={filteredDeposits} onConfirm={confirmDeposit} /></section>
+              <div className="stat-grid stat-grid-small"><StatCard label="Total savings" value={money(savingTotal)} note="All recorded deposits" icon="deposits" tone="green" /><StatCard label="Deposits recorded" value={String(deposits.length)} note="Across all channels" icon="calendar" tone="blue" /><StatCard label="Mobile money" value={money(deposits.filter((d) => d.method === 'Mobile Money' && isConfirmedDeposit(d)).reduce((sum, d) => sum + Number(d.amount || 0), 0))} note="Confirmed mobile deposits" icon="phone" tone="purple" /></div>
+              <section className="panel table-panel"><div className="panel-heading panel-heading-wrap"><div><h2>Deposit log</h2><p>Live ledger · updates as transactions are recorded</p></div><div className="table-controls"><div className="search-box"><Icon name="search" size={16} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search member or reference" aria-label="Search deposits" /></div><select className="filter-select" value={depositFilter} onChange={(e) => setDepositFilter(e.target.value)} aria-label="Filter by payment channel"><option>All channels</option><option>Mobile Money</option><option>Till</option><option>Bank transfer</option><option>Cash</option></select></div></div><DepositTable items={filteredDeposits} onConfirm={confirmDeposit} onReject={rejectDeposit} /></section>
             </>
           )}
 
           {activePage === 'loans' && (
             <>
-              <PageHeading eyebrow="LENDING" title="Loan management" description="Review applications, manage repayments and keep schedules on track." action={<button className="button button-primary" onClick={() => openNewModal('loan')}><Icon name="plus" /> New application</button>} />
+              <PageHeading eyebrow="LENDING" title="Loan management" description="Review applications, manage repayments and keep schedules on track." action={<div className="heading-actions"><button className="button button-quiet" onClick={exportTrainingData} title="Finished loans as a CSV file for retraining the credit-score model">Export for ChamaTrust</button><button className="button button-primary" onClick={() => openNewModal('loan')}><Icon name="plus" /> New application</button></div>} />
               <div className="stat-grid stat-grid-small"><StatCard label="Awaiting review" value={String(pendingLoans.length)} note="Applications to decide" icon="clock" tone="orange" /><StatCard label="Active portfolio" value={money(outstandingTotal)} note={`${activeLoans.length} loans in repayment`} icon="loans" tone="blue" /><StatCard label="Repaid in full" value={String(loans.filter((loan) => loan.status === 'repaid').length)} note="Completed loans" icon="check" tone="green" /></div>
-              <section className="panel table-panel"><div className="panel-heading panel-heading-wrap"><div><h2>Loan applications & portfolio</h2><p>Approve requests, inspect schedules and record repayments</p></div><div className="table-controls"><div className="search-box"><Icon name="search" size={16} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search member or purpose" aria-label="Search loans" /></div><select className="filter-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter loan status"><option>All statuses</option><option>Pending</option><option>Active</option><option>Repaid</option><option>Rejected</option></select></div></div><LoanTable loans={filteredLoans} onDecision={decideLoan} onInspect={setSelectedLoan} onRepay={(loan) => { setSelectedLoan(loan); setModal('repayment') }} /></section>
+              <section className="panel table-panel"><div className="panel-heading panel-heading-wrap"><div><h2>Loan applications & portfolio</h2><p>Approve requests, inspect schedules and record repayments</p></div><div className="table-controls"><div className="search-box"><Icon name="search" size={16} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search member or purpose" aria-label="Search loans" /></div><select className="filter-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} aria-label="Filter loan status"><option>All statuses</option><option>Pending</option><option>Active</option><option>Repaid</option><option>Rejected</option></select></div></div><LoanTable loans={filteredLoans} scores={creditScores} onScore={setRiskLoan} onDecision={decideLoan} onInspect={setSelectedLoan} onRepay={(loan) => { setSelectedLoan(loan); setModal('repayment') }} /></section>
+              <section className="panel table-panel">
+                <div className="panel-heading"><div><h2>Repayments reported on USSD</h2><p>Members report these after paying the SACCO. Check each transaction ID against the SACCO's records, then confirm or reject.</p></div><span className="pending-count">{pendingReports.length}</span></div>
+                <div className="table-wrap">
+                  <table><thead><tr><th>Member</th><th>Reported</th><th>Transaction ID</th><th>Loan balance</th><th className="align-right">Amount</th><th className="align-right">Action</th></tr></thead>
+                    <tbody>{pendingReports.map((report) => { const loan = loanById.get(report.loanId); return <tr key={report.id}><td><div className="table-member"><div className="avatar avatar-tiny">{report.memberName?.slice(0, 1) || 'M'}</div><div><strong>{report.memberName || 'Member'}</strong><span>{report.memberNo || '—'}</span></div></div></td><td>{formatDate(report.createdAt)}</td><td>{report.reference}</td><td>{loan ? money(outstandingOf(loan)) : '—'}</td><td className="align-right amount-cell">{money(report.amount)}</td><td className="align-right action-cell"><button className="button button-approve" onClick={() => decideRepaymentReport(report, true)}>Confirm</button><button className="button button-reject" onClick={() => decideRepaymentReport(report, false)}>Reject</button></td></tr> })}</tbody>
+                  </table>
+                  {!pendingReports.length && <EmptyState icon="check" title="Nothing to confirm" text="Repayments members report on USSD (option 6) appear here." />}
+                </div>
+              </section>
+            </>
+          )}
+
+          {activePage === 'members' && (
+            <>
+              <PageHeading eyebrow="MEMBERS" title="Members" description="Everyone registered with the SACCO, with or without the mobile app. Edit contact details, loan limits and KYC, or reset a USSD PIN." action={<button className="button button-primary" onClick={() => openNewModal('member')}><Icon name="plus" /> Register member</button>} />
+              <div className="stat-grid stat-grid-small">
+                <StatCard label="Members" value={String(members.length)} note="Registered with the SACCO" icon="users" tone="purple" />
+                <StatCard label="KYC verified" value={String(members.filter((member) => member.kycStatus === 'verified').length)} note={`${members.filter((member) => member.kycStatus !== 'verified').length} pending verification`} icon="check" tone="green" />
+                <StatCard label="Mobile app" value={String(members.filter((member) => memberSummaries.get(member.id)?.appAccount).length)} note="Members who activated the app" icon="phone" tone="blue" />
+              </div>
+              <section className="panel table-panel">
+                <div className="panel-heading panel-heading-wrap">
+                  <div><h2>Member list</h2><p>USSD finds members by their phone number</p></div>
+                  <div className="table-controls"><div className="search-box"><Icon name="search" size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search name, number, phone or email" aria-label="Search members" /></div></div>
+                </div>
+                <div className="table-wrap">
+                  <table className="user-accounts-table">
+                    <thead><tr><th>Member</th><th>Phone</th><th>Email</th><th>KYC</th><th>Loan limit</th><th>Savings</th><th>Loan balance</th><th>Mobile app</th><th className="align-right">Actions</th></tr></thead>
+                    <tbody>
+                      {members.filter((member) => !search || `${member.name} ${member.memberNo} ${member.phone} ${member.email}`.toLowerCase().includes(search.toLowerCase())).map((member) => {
+                        const summary = memberSummaries.get(member.id)
+                        return (
+                          <tr key={member.id}>
+                            <td><div className="table-member"><div className="avatar avatar-tiny">{(member.name || 'M').slice(0, 1)}</div><div><strong>{member.name}</strong><span>{member.memberNo}</span></div></div></td>
+                            <td>{member.phone || '—'}</td>
+                            <td>{member.email || '—'}</td>
+                            <td><span className={`status-pill ${member.kycStatus === 'verified' ? 'status-active' : 'status-pending'}`}>{member.kycStatus === 'verified' ? 'Verified' : 'Pending'}</span></td>
+                            <td>{money(member.loanLimit)}</td>
+                            <td>{money(summary?.savings)}</td>
+                            <td>{summary?.loanBalance ? money(summary.loanBalance) : '—'}</td>
+                            <td>{summary?.appAccount ? 'Activated' : 'Not yet'}</td>
+                            <td className="align-right action-cell"><button className="button button-table" onClick={() => { setActionError(''); setEditingMember(member) }}>Edit</button><button className="button button-table" onClick={() => resetPin(member)}>Reset PIN</button></td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                  {!members.length && <EmptyState icon="users" title="No members yet" text="Register a member so they can use USSD and the mobile app." />}
+                </div>
+              </section>
             </>
           )}
 
@@ -780,6 +1012,8 @@ function App() {
       {modal === 'deposit' && <DepositDialog members={members} onClose={() => setModal('')} onSave={saveDeposit} busy={busy} />}
       {modal === 'loan' && <LoanDialog members={members} onClose={() => setModal('')} onSave={saveLoan} busy={busy} />}
       {modal === 'repayment' && selectedLoan && <RepaymentDialog loan={selectedLoan} onClose={() => setModal('')} onSave={saveRepayment} busy={busy} />}
+      {editingMember && <MemberEditDialog member={editingMember} onClose={() => setEditingMember(null)} onSave={updateMember} busy={busy} error={actionError} />}
+      {riskLoan && creditScores.get(riskLoan.id) && <RiskDialog loan={riskLoan} risk={creditScores.get(riskLoan.id)} onClose={() => setRiskLoan(null)} />}
       {selectedLoan && modal !== 'repayment' && <LoanDetails loan={loans.find((item) => item.id === selectedLoan.id) || selectedLoan} repayments={repayments} onClose={() => setSelectedLoan(null)} />}
       {toast && <div className="toast"><span className="toast-check"><Icon name="check" size={15} /></span>{toast}</div>}
     </div>
@@ -794,22 +1028,22 @@ function StatCard({ label, value, note, icon, tone }) {
   return <section className="stat-card"><div className={`stat-icon stat-${tone}`}><Icon name={icon} size={19} /></div><span className="stat-label">{label}</span><strong className="stat-value">{value}</strong><span className="stat-note">{note}</span><span className={`stat-spark spark-${tone}`}><i /><i /><i /><i /><i /><i /><i /></span></section>
 }
 
-function DepositTable({ items, compact = false, onConfirm }) {
+function DepositTable({ items, compact = false, onConfirm, onReject }) {
   return (
     <div className="table-wrap">
       <table><thead><tr><th>Member</th><th>Date</th><th>Channel</th>{onConfirm && <th>Status</th>}<th className="align-right">Amount</th>{onConfirm && <th className="align-right">Action</th>}</tr></thead>
-        <tbody>{items.map((item) => <tr key={item.id}><td><div className="table-member"><div className="avatar avatar-tiny">{item.memberName?.slice(0, 1) || 'M'}</div><div><strong>{item.memberName || 'Member'}</strong><span>{item.memberNo || '—'}</span></div></div></td><td>{formatDate(item.receivedAt || item.createdAt, compact ? { day: 'numeric', month: 'short' } : { dateStyle: 'medium' })}</td><td><span className={`channel-pill ${item.method === 'Mobile Money' ? 'channel-mobile' : item.method === 'Till' ? 'channel-till' : ''}`}>{item.method || 'Other'}</span>{item.reference && <span className="table-reference" title="Reference or transaction ID">{item.reference}</span>}</td>{onConfirm && <td><DepositStatus deposit={item} /></td>}<td className="align-right amount-cell">{money(item.amount)}</td>{onConfirm && <td className="align-right">{item.status === 'pending' && item.paymentStatus !== 'failed' ? <button className="button button-approve" onClick={() => onConfirm(item)}>Confirm</button> : '—'}</td>}</tr>)}</tbody>
+        <tbody>{items.map((item) => <tr key={item.id}><td><div className="table-member"><div className="avatar avatar-tiny">{item.memberName?.slice(0, 1) || 'M'}</div><div><strong>{item.memberName || 'Member'}</strong><span>{item.memberNo || '—'}</span></div></div></td><td>{formatDate(item.receivedAt || item.createdAt, compact ? { day: 'numeric', month: 'short' } : { dateStyle: 'medium' })}</td><td><span className={`channel-pill ${item.method === 'Mobile Money' ? 'channel-mobile' : item.method === 'Till' ? 'channel-till' : ''}`}>{item.method || 'Other'}</span>{item.reference && <span className="table-reference" title="Reference or transaction ID">{item.reference}</span>}</td>{onConfirm && <td><DepositStatus deposit={item} /></td>}<td className="align-right amount-cell">{money(item.amount)}</td>{onConfirm && <td className="align-right">{item.status === 'pending' && item.paymentStatus !== 'failed' ? <span className="action-cell"><button className="button button-approve" onClick={() => onConfirm(item)}>Confirm</button>{onReject && <button className="button button-reject" onClick={() => onReject(item)}>Reject</button>}</span> : '—'}</td>}</tr>)}</tbody>
       </table>
       {!items.length && <EmptyState icon="deposits" title="No deposits yet" text="Recorded member deposits will appear here." />}
     </div>
   )
 }
 
-function LoanTable({ loans, onDecision, onInspect, onRepay }) {
+function LoanTable({ loans, scores, onScore, onDecision, onInspect, onRepay }) {
   return (
     <div className="table-wrap">
-      <table><thead><tr><th>Member</th><th>Requested</th><th>Terms</th><th>Status</th><th>Outstanding</th><th className="align-right">Actions</th></tr></thead>
-        <tbody>{loans.map((loan) => <tr key={loan.id}><td><div className="table-member"><div className="avatar avatar-tiny">{loan.memberName?.slice(0, 1) || 'M'}</div><div><strong>{loan.memberName}</strong><span>{loan.memberNo}</span></div></div></td><td>{money(loan.amount)}</td><td>{loan.annualRate}% · {loan.termMonths} mo</td><td><StatusPill status={loan.status} /></td><td>{loan.status === 'pending' || loan.status === 'rejected' ? '—' : money(loan.outstandingBalance ?? loan.totalPayable ?? loan.amount)}</td><td className="align-right action-cell">{loan.status === 'pending' ? <><button className="button button-approve" onClick={() => onDecision(loan, 'active')}>Approve</button><button className="button button-reject" onClick={() => onDecision(loan, 'rejected')}>Reject</button></> : <><button className="button button-table" onClick={() => onInspect(loan)}>Schedule</button>{loan.status === 'active' && <button className="button button-table" onClick={() => onRepay(loan)}>Repayment</button>}</>}</td></tr>)}</tbody>
+      <table><thead><tr><th>Member</th><th>Requested</th><th title="ChamaTrust credit score: higher is safer. Advisory only.">Credit score</th><th>Terms</th><th>Status</th><th>Outstanding</th><th className="align-right">Actions</th></tr></thead>
+        <tbody>{loans.map((loan) => <tr key={loan.id}><td><div className="table-member"><div className="avatar avatar-tiny">{loan.memberName?.slice(0, 1) || 'M'}</div><div><strong>{loan.memberName}</strong><span>{loan.memberNo}</span></div></div></td><td>{money(loan.amount)}</td><td>{scores?.get(loan.id) ? <button className={`score-pill ${scores.get(loan.id).review ? 'score-review' : ''}`} onClick={() => onScore(loan)} title="See how this score was worked out">{scores.get(loan.id).score}/100</button> : '—'}</td><td>{loan.annualRate}% · {loan.termMonths} mo</td><td><StatusPill status={loan.status} /></td><td>{loan.status === 'pending' || loan.status === 'rejected' ? '—' : money(loan.outstandingBalance ?? loan.totalPayable ?? loan.amount)}</td><td className="align-right action-cell">{loan.status === 'pending' ? <><button className="button button-approve" onClick={() => onDecision(loan, 'active')}>Approve</button><button className="button button-reject" onClick={() => onDecision(loan, 'rejected')}>Reject</button></> : <><button className="button button-table" onClick={() => onInspect(loan)}>Schedule</button>{loan.status === 'active' && <button className="button button-table" onClick={() => onRepay(loan)}>Repayment</button>}</>}</td></tr>)}</tbody>
       </table>
       {!loans.length && <EmptyState icon="loans" title="No loan applications" text="New applications will appear here for review." />}
     </div>
@@ -818,6 +1052,7 @@ function LoanTable({ loans, onDecision, onInspect, onRepay }) {
 
 // USSD deposits carry a paymentStatus from the Mobile Money prompt.
 function DepositStatus({ deposit }) {
+  if (deposit.status === 'rejected') return <span className="status-pill status-rejected">Rejected</span>
   if (deposit.status !== 'pending') return <span className="status-pill status-active">Confirmed</span>
   if (deposit.paymentStatus === 'failed') return <span className="status-pill status-rejected">Prompt failed</span>
   if (deposit.paymentStatus === 'prompt_sent') return <span className="status-pill status-pending">Awaiting payment</span>

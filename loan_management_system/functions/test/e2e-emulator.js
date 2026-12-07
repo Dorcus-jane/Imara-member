@@ -76,6 +76,28 @@ async function clientWrite(uid, docPath, fields) {
   });
   return response.status;
 }
+// Writes the way the web SDK does: fields, an optional update mask (only
+// those fields change) and fields set to the server's request time.
+async function clientCommit(uid, docPath, fields,
+    {mask = null, serverTimes = []} = {}) {
+  const name = `projects/${PROJECT}/databases/(default)/documents/${docPath}`;
+  const write = {update: {name, fields: Object.fromEntries(
+      Object.entries(fields).map(([k, v]) => [k, typeof v === "number" ?
+        {integerValue: String(v)} : {stringValue: v}]))}};
+  if (mask) write.updateMask = {fieldPaths: mask};
+  if (serverTimes.length) {
+    write.updateTransforms = serverTimes.map((fieldPath) =>
+      ({fieldPath, setToServerValue: "REQUEST_TIME"}));
+  }
+  const response = await fetch(`${FS}/v1/projects/${PROJECT}/databases/` +
+    "(default)/documents:commit", {
+    method: "POST",
+    headers: {"authorization": `Bearer ${unsignedToken(uid)}`,
+      "content-type": "application/json"},
+    body: JSON.stringify({writes: [write]}),
+  });
+  return response.status;
+}
 async function clientRead(uid, docPath) {
   const response = await fetch(`${FS}/v1/projects/${PROJECT}/databases/` +
     `(default)/documents/${docPath}`,
@@ -185,6 +207,23 @@ async function startStandalone() {
     assert.equal(deposits.docs[0].data().status, "pending");
   });
 
+  await check("loan repayment is reported for the SACCO to confirm",
+      async () => {
+        await db.doc("loans/active1").set({memberId: "m1", userId: "u1",
+          status: "active", amount: 100000, totalPayable: 110000,
+          outstandingBalance: 110000, schedule: [],
+          approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: admin.firestore.FieldValue.serverTimestamp()});
+        assert.match(await send("6*20000*MP600001*1*5678"),
+            /sent to the SACCO/);
+        assert.match(await send("6*20000*MP555001*1*5678"),
+            /already reported/);
+        const reports = await db.collection("repaymentReports").get();
+        assert.equal(reports.size, 1);
+        assert.equal(reports.docs[0].data().loanId, "active1");
+        assert.equal(reports.docs[0].data().status, "pending");
+      });
+
   console.log("Firestore security rules");
   await check("admin cannot save a member phone with spaces", async () => {
     assert.equal(await clientWrite("admin1", "members/m5", {name: "A",
@@ -204,6 +243,46 @@ async function startStandalone() {
   await check("nobody can read ussdPins from an app", async () => {
     assert.equal(await clientRead("admin1", "ussdPins/m1"), 403);
     assert.equal(await clientRead("u1", "ussdPins/m1"), 403);
+  });
+
+  await check("admin cannot save a negative loan limit", async () => {
+    assert.equal(await clientWrite("admin1", "members/m8", {name: "D",
+      memberNo: "IM-8", phone: "+256701234569", email: "d@x.ug",
+      loanLimit: -5}), 403);
+  });
+  await check("only an admin can confirm a repayment report, once",
+      async () => {
+        const report = (await db.collection("repaymentReports").get()).docs[0];
+        const path = `repaymentReports/${report.id}`;
+        const confirm = (uid) => clientCommit(uid, path,
+            {status: "confirmed", reviewedBy: uid, repaymentId: "r1"},
+            {mask: ["status", "reviewedBy", "repaymentId"],
+              serverTimes: ["reviewedAt"]});
+        assert.equal(await clientCommit("admin1", path, {amount: 1},
+            {mask: ["amount"]}), 403);
+        assert.equal(await confirm("u1"), 403);
+        assert.equal(await confirm("admin1"), 200);
+        assert.equal(await confirm("admin1"), 403);
+      });
+  await check("admin PIN reset cannot write or read a PIN hash", async () => {
+    const reset = (uid, extra = {}) => clientCommit(uid, "ussdPins/m1",
+        {resetBy: uid, ...extra}, {serverTimes: ["resetAt"]});
+    assert.equal(await reset("u1"), 403);
+    assert.equal(await reset("admin1", {pinHash: "scrypt$x$y"}), 403);
+    assert.equal(await clientCommit("admin1", "ussdPins/nobody",
+        {resetBy: "admin1"}, {serverTimes: ["resetAt"]}), 403);
+    assert.equal(await reset("admin1"), 200);
+    assert.equal(await clientRead("admin1", "ussdPins/m1"), 403);
+  });
+  await check("after the reset the member sets a new PIN", async () => {
+    assert.match(await send(""), /Your PIN was reset by the SACCO/);
+    assert.match(await send("1357*1357"), /Your USSD PIN is set/);
+    assert.match(await send("1*5678"), /Incorrect PIN/);
+    assert.match(await send("1*1357"), /Savings/);
+  });
+  await check("apps cannot read or write the SMS log", async () => {
+    assert.equal(await clientWrite("admin1", "smsLog/x", {status: "sent"}),
+        403);
   });
 
   console.log(`\nE2E PASSED: ${passed} checks`);

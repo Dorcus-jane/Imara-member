@@ -47,13 +47,26 @@ service cloud.firestore {
       // USSD finds members by phone, so it must be stored as +2567XXXXXXXX.
       allow create, update: if isAdmin()
         && request.resource.data.phone is string
-        && request.resource.data.phone.matches('[+]256[37][0-9]{8}');
+        && request.resource.data.phone.matches('[+]256[37][0-9]{8}')
+        && (!('loanLimit' in request.resource.data)
+          || (request.resource.data.loanLimit is number
+            && request.resource.data.loanLimit >= 0))
+        && (!('kycStatus' in request.resource.data)
+          || request.resource.data.kycStatus in ['pending', 'verified']);
       allow delete: if isAdmin();
     }
 
-    // USSD PIN hashes: read and written only by the ussdWebhook function.
+    // USSD PIN hashes: read and written by the USSD service. An admin can
+    // reset a PIN only by replacing the whole document with who reset it and
+    // when; the member then sets a new PIN on their next dial. Nobody can
+    // read a hash from an app.
     match /ussdPins/{memberId} {
-      allow read, write: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['resetAt', 'resetBy'])
+        && request.resource.data.resetAt == request.time
+        && request.resource.data.resetBy == request.auth.uid
+        && exists(/databases/$(database)/documents/members/$(memberId));
+      allow read, delete: if false;
     }
 
     match /deposits/{depositId} {
@@ -96,6 +109,25 @@ service cloud.firestore {
     match /repayments/{repaymentId} {
       allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
       allow write: if isAdmin();
+    }
+
+    // Loan repayments members report on USSD. The USSD service creates them;
+    // an admin confirms (recording a repayment) or rejects each one once.
+    match /repaymentReports/{reportId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow update: if isAdmin()
+        && resource.data.status == 'pending'
+        && request.resource.data.status in ['confirmed', 'rejected']
+        && request.resource.data.reviewedBy == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'reviewedAt', 'reviewedBy', 'repaymentId']);
+      allow create, delete: if false;
+    }
+
+    // SMS sent to members: written only by the SMS service, readable by admins.
+    match /smsLog/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
     }
   }
 }
