@@ -545,7 +545,7 @@ async function createLoanRequest({sessionId, account, amount, termMonths}) {
   return {
     created: end(
         `Your loan request of UGX ${amount} has been received ` +
-        "for approval. You will receive an SMS/WhatsApp shortly."),
+        "for approval. Dial again and choose 1 to see it once approved."),
     duplicate: end("Your loan request was already received for approval."),
     pending: end(PENDING_LOAN_MESSAGE),
     overdue: end(OVERDUE_MESSAGE),
