@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { View } from 'react-native';
 import { DefaultTheme, NavigationContainer } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
@@ -11,7 +11,7 @@ import { Manrope_500Medium, Manrope_600SemiBold } from '@expo-google-fonts/manro
 import { InstrumentSerif_400Regular } from '@expo-google-fonts/instrument-serif';
 import TabBar from './src/components/TabBar';
 import { AuthProvider } from './src/context/AuthContext';
-import { signIn } from './src/data/api';
+import { restoreSession, signIn, signOut } from './src/data/api';
 import { Member } from './src/data/types';
 import ApplicationStatusScreen from './src/screens/ApplicationStatusScreen';
 import ApplyLoanScreen from './src/screens/ApplyLoanScreen';
@@ -72,6 +72,9 @@ export default function App() {
   const [member, setMember] = useState<Member | null>(null);
   const [offline, setOffline] = useState(false);
 
+  // Firebase keeps the login on the phone: open straight into the account.
+  useEffect(() => restoreSession(setMember), []);
+
   if (!fontsLoaded) {
     return <View style={{ flex: 1, backgroundColor: colors.canvas }} />;
   }
@@ -89,7 +92,7 @@ export default function App() {
             value={{
               member,
               signOut: () => {
-                setMember(null);
+                signOut().finally(() => setMember(null));
                 setOffline(false);
               },
               offline,

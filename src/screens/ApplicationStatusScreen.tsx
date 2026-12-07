@@ -7,7 +7,7 @@ import Row from '../components/Row';
 import Screen from '../components/Screen';
 import { Card, SoftBox } from '../components/Card';
 import { useAuth } from '../context/AuthContext';
-import { getLoans, previewDecision } from '../data/api';
+import { getLoans } from '../data/api';
 import { Loan } from '../data/types';
 import { colors, fonts, type } from '../theme/theme';
 import { formatDate, formatUGX } from '../utils/format';
@@ -16,7 +16,6 @@ import { useLoad } from '../utils/useLoad';
 export default function ApplicationStatusScreen({ navigation, route }: any) {
   const { member } = useAuth();
   const loanId: string | undefined = route.params?.loanId;
-  const [busy, setBusy] = useState(false);
   const loan = useLoad<Loan | undefined>(
     async () => {
       const all = await getLoans(member.id);
@@ -25,17 +24,6 @@ export default function ApplicationStatusScreen({ navigation, route }: any) {
     [member.id, loanId],
     undefined,
   );
-
-  const previewApproval = async () => {
-    if (!loan) return;
-    setBusy(true);
-    try {
-      await previewDecision(loan.id);
-      navigation.navigate('LoanDetails', { loanId: loan.id });
-    } finally {
-      setBusy(false);
-    }
-  };
 
   return (
     <Screen
@@ -76,9 +64,6 @@ export default function ApplicationStatusScreen({ navigation, route }: any) {
         You can apply again once this request has a decision. This helps prevent duplicate applications.
       </Text>
 
-      <Pressable onPress={previewApproval} disabled={busy || !loan}>
-        <Text style={styles.demo}>Demo: preview SACCO decision →</Text>
-      </Pressable>
     </Screen>
   );
 }

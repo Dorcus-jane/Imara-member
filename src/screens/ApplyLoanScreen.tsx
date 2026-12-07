@@ -41,7 +41,8 @@ export default function ApplyLoanScreen({ navigation }: any) {
   );
 
   const amount = Number(amountText.replace(/[^0-9]/g, '')) || 0;
-  const limit = savings * MAX_LOAN_MULTIPLE;
+  // The SACCO sets each member's limit in the admin portal.
+  const limit = member.loanLimit ?? savings * MAX_LOAN_MULTIPLE;
   const overLimit = amount > limit && amount > 0;
   const totals = loanTotals(amount, INTEREST_RATE, term);
 
@@ -87,7 +88,7 @@ export default function ApplyLoanScreen({ navigation }: any) {
         <Text style={[styles.caption, overLimit && { color: colors.danger }]}>
           {overLimit
             ? `Above your limit of ${formatUGX(limit)}. The SACCO may decline it.`
-            : `Example limit: ${formatUGX(limit)} · ${MAX_LOAN_MULTIPLE}× your saving`}
+            : `Your loan limit: ${formatUGX(limit)}`}
         </Text>
       </View>
 

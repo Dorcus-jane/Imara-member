@@ -47,7 +47,7 @@ export default function RiskScoreScreen({ navigation }: any) {
         </Text>
       </SoftBox>
 
-      <Text style={styles.caption}>Updated {formatDate(TODAY)} · Example score</Text>
+      <Text style={styles.caption}>Updated {formatDate(TODAY)} · From your SACCO records</Text>
     </Screen>
   );
 }

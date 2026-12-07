@@ -105,6 +105,19 @@ async function clientRead(uid, docPath) {
   return response.status;
 }
 
+async function clientQuery(uid, collectionId, field, value) {
+  const response = await fetch(`${FS}/v1/projects/${PROJECT}/databases/` +
+    "(default)/documents:runQuery", {
+    method: "POST",
+    headers: {"authorization": `Bearer ${unsignedToken(uid)}`,
+      "content-type": "application/json"},
+    body: JSON.stringify({structuredQuery: {from: [{collectionId}],
+      where: {fieldFilter: {field: {fieldPath: field}, op: "EQUAL",
+        value: {stringValue: value}}}}}),
+  });
+  return response.status;
+}
+
 async function startStandalone() {
   const {spawn} = require("node:child_process");
   const port = 5070;
@@ -283,6 +296,48 @@ async function startStandalone() {
   await check("apps cannot read or write the SMS log", async () => {
     assert.equal(await clientWrite("admin1", "smsLog/x", {status: "sent"}),
         403);
+  });
+
+  console.log("Member app (rules)");
+  await check("a member reads their own records, even older ones",
+      async () => {
+        // d1 was recorded before u1 had the app, so it has userId null.
+        assert.equal(await clientQuery("u1", "deposits", "memberId", "m1"),
+            200);
+        assert.equal(await clientQuery("u1", "loans", "memberId", "m1"), 200);
+        assert.equal(await clientQuery("u1", "repayments", "memberId", "m1"),
+            200);
+      });
+  await check("but never another member's", async () => {
+    assert.equal(await clientQuery("u1", "deposits", "memberId", "m6"), 403);
+    assert.equal(await clientQuery("stranger", "deposits", "memberId", "m1"),
+        403);
+  });
+  await check("activation links a login to the member with that email",
+      async () => {
+        await db.doc("members/m9").set({name: "Joy", memberNo: "IM-9",
+          phone: "+256701111999", email: "joy@example.com",
+          loanLimit: 300000});
+        assert.equal(await clientQuery("joy", "members", "email",
+            "joy@example.com"), 200);
+        assert.equal(await clientQuery("joy", "members", "email",
+            "grace@example.com"), 403);
+        const link = {memberId: "m9", memberNo: "IM-9", name: "Joy",
+          email: "joy@example.com", phone: "+256701111999", createdAt: "x"};
+        assert.equal(await clientWrite("joy", "users/joy",
+            {...link, memberNo: "IM-1"}), 403);
+        assert.equal(await clientWrite("joy", "users/joy", link), 200);
+        assert.equal(await clientQuery("joy", "deposits", "memberId", "m9"),
+            200);
+      });
+  await check("members apply for loans within their limit only", async () => {
+    const loan = (id, amount) => clientWrite("joy", `loans/${id}`, {
+      userId: "joy", memberId: "m9", memberName: "Joy", memberNo: "IM-9",
+      amount, annualRate: 12, termMonths: 6, purpose: "Stock",
+      guarantorName: "", guarantorPhone: "", status: "pending",
+      createdAt: "x", createdBy: "joy"});
+    assert.equal(await loan("big", 900000), 403);
+    assert.equal(await loan("ok", 200000), 200);
   });
 
   console.log(`\nE2E PASSED: ${passed} checks`);

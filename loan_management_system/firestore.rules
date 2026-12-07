@@ -21,6 +21,15 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.memberNo == memberNo;
     }
 
+    // The member record this app login is linked to (users/{uid}.memberId).
+    // Lets members read records the SACCO or USSD made before they activated
+    // the app, which carry no userId.
+    function ownMember(memberId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.memberId == memberId;
+    }
+
     match /admins/{uid} {
       allow get: if signedIn() && request.auth.uid == uid;
       allow list, create, update, delete: if false;
@@ -70,7 +79,8 @@ service cloud.firestore {
     }
 
     match /deposits/{depositId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid)
+        || ownMember(resource.data.memberId);
       allow create: if isAdmin()
         || (signedIn()
           && linkedMember(request.resource.data.memberId, request.resource.data.memberNo)
@@ -85,7 +95,8 @@ service cloud.firestore {
     }
 
     match /loans/{loanId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid)
+        || ownMember(resource.data.memberId);
       allow create: if isAdmin()
         || (signedIn()
           && linkedMember(request.resource.data.memberId, request.resource.data.memberNo)
@@ -107,14 +118,16 @@ service cloud.firestore {
     }
 
     match /repayments/{repaymentId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid)
+        || ownMember(resource.data.memberId);
       allow write: if isAdmin();
     }
 
     // Loan repayments members report on USSD. The USSD service creates them;
     // an admin confirms (recording a repayment) or rejects each one once.
     match /repaymentReports/{reportId} {
-      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid);
+      allow read: if isAdmin() || (signedIn() && resource.data.userId == request.auth.uid)
+        || ownMember(resource.data.memberId);
       allow update: if isAdmin()
         && resource.data.status == 'pending'
         && request.resource.data.status in ['confirmed', 'rejected']
