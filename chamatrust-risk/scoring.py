@@ -1,3 +1,5 @@
+import pandas as pd
+
 FEATURES = ["on_time_rate", "tenure_months", "past_loans_on_time",
             "past_loans_late", "loan_to_savings", "guarantor_cover"]
 
@@ -17,8 +19,10 @@ def score_with_reasons(model, row):
     contrib = clf.coef_[0] * z                      # + raises risk, - lowers risk
     p_default = float(model.predict_proba(row)[0, 1])
     pairs = sorted(zip(FEATURES, contrib), key=lambda t: t[1])
-    helps = [READABLE[f](row[f].iloc[0]) for f, c in pairs[:2] if c < 0]
-    hurts = [READABLE[f](row[f].iloc[0]) for f, c in pairs[::-1][:2] if c > 0]
+    # Inputs that were not recorded are neither strengths nor concerns.
+    known = [(f, c) for f, c in pairs if not pd.isna(row[f].iloc[0])]
+    helps = [READABLE[f](row[f].iloc[0]) for f, c in known[:2] if c < 0]
+    hurts = [READABLE[f](row[f].iloc[0]) for f, c in known[::-1][:2] if c > 0]
     return {"score": round((1 - p_default) * 100),
             "default_probability": round(p_default, 3),
             "strengths": helps, "concerns": hurts}

@@ -3,8 +3,10 @@
   "description": "Cloud Functions for Firebase",
   "scripts": {
     "lint": "eslint .",
-    "test": "node --test test/ussd.test.js test/phone.test.js test/cors.test.js",
+    "test": "node --test test/ussd.test.js test/phone.test.js test/cors.test.js test/standalone.test.js test/sms.test.js test/notify.test.js",
     "test:emulator": "node test/run-e2e.js",
+    "test:standalone": "node test/run-e2e.js --standalone",
+    "demo": "node test/ussd-demo.js",
     "serve": "firebase emulators:start --only functions",
     "shell": "firebase functions:shell",
     "start": "npm run shell",

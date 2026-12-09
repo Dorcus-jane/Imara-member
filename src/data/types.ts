@@ -1,4 +1,4 @@
-export type Channel = 'Till' | 'Bank transfer' | 'Mobile money';
+export type Channel = 'Till' | 'Bank transfer' | 'Mobile money' | 'Cash';
 export type LoanStatus = 'Pending' | 'Approved' | 'Rejected' | 'Repaid';
 export type RiskLabel = 'Low risk' | 'Medium risk' | 'High risk' | 'Not enough history';
 
@@ -9,6 +9,7 @@ export interface Member {
   email: string;
   phone: string;
   joinedDate: string; // YYYY-MM-DD
+  loanLimit?: number; // UGX, set by the SACCO
 }
 
 // Summary of a member's saving and repayment habits.
@@ -44,6 +45,9 @@ export interface Loan {
   completedDate?: string;
   note?: string;
   repaid: number;
+  outstanding?: number; // from the SACCO's repayment schedule
+  totalPayable?: number;
+  nextDueDate?: string; // next unpaid instalment
 }
 
 export interface RiskResult {

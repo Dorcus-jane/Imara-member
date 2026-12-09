@@ -29,9 +29,9 @@
       <h1>USSD Simulator</h1>
       <p>Test the <strong>*123#</strong> menu using a registered member phone number. Each submission sends the cumulative Africa’s Talking-style <code>text</code> value.</p>
       <section class="panel" aria-label="USSD session">
-        <label for="endpoint">Local Functions Emulator URL</label>
+        <label for="endpoint">USSD service URL</label>
         <input id="endpoint" type="url" />
-        <label for="key">Webhook key (USSD_WEBHOOK_SECRET in functions/.secret.local)</label>
+        <label for="key">Webhook key (the part after <code>?key=</code> in the Africa’s Talking callback URL)</label>
         <input id="key" type="password" autocomplete="off" />
         <label for="phone">Member phone number</label>
         <input id="phone" type="tel" value="+256" autocomplete="tel" />
@@ -49,7 +49,7 @@
         </div>
         <p id="status" class="status" role="status"></p>
       </section>
-      <p class="hint">Start the Functions and Firestore emulators from the project root with <code>npx firebase emulators:start --only functions,firestore</code>.</p>
+      <p class="hint">On this computer it uses the local emulators (<code>npx firebase emulators:start --only functions,firestore</code>); online it uses the live USSD service and real member data.</p>
     </main>
     <script>
       const projectId = "wallet-application-1bd18";
@@ -64,7 +64,10 @@
       const restart = document.getElementById("restart");
       const send = document.getElementById("send");
       const status = document.getElementById("status");
-      endpoint.value = `http://127.0.0.1:5001/${projectId}/us-central1/ussdWebhook`;
+      const local = ["localhost", "127.0.0.1"].includes(location.hostname);
+      endpoint.value = local
+        ? `http://127.0.0.1:5001/${projectId}/us-central1/ussdWebhook`
+        : "https://imara-ussd.vercel.app/api/ussd";
 
       let sessionId = "";
       let cumulativeText = "";
@@ -97,7 +100,7 @@
             reply.focus();
           }
         } catch (error) {
-          status.textContent = `Could not reach the emulator: ${error.message}`;
+          status.textContent = `Could not reach the USSD service: ${error.message}`;
           active = false;
           replyForm.hidden = true;
           startActions.hidden = false;

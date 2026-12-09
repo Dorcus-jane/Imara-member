@@ -9,10 +9,13 @@ const env = {...process.env};
 delete env.npm_config_prefix;
 
 const windows = process.platform === "win32";
-const script = "node functions/test/e2e-emulator.js";
+// --standalone tests standalone.js, which needs only Firestore.
+const standalone = process.argv.includes("--standalone");
+const script = "node functions/test/e2e-emulator.js" +
+  (standalone ? " --standalone" : "");
 const result = spawnSync(windows ? "npx.cmd" : "npx", [
   "--yes", "firebase-tools", "emulators:exec",
-  "--only", "functions,firestore",
+  "--only", standalone ? "firestore" : "functions,firestore",
   "--project", "demo-imara",
   windows ? `"${script}"` : script,
 ], {

@@ -1,0 +1,4 @@
+# Never upload local secrets or tests to Vercel.
+*.local
+.env*
+test

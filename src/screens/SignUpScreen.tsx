@@ -13,10 +13,9 @@ type Props = { navigation: any; onActivated: (member: Member) => void };
 
 // Screen 16 · Sign up. A member activates the account their SACCO invited them to.
 export default function SignUpScreen({ navigation, onActivated }: Props) {
-  const [memberNumber, setMemberNumber] = useState('YM 2334');
-  const [email, setEmail] = useState('amina@example.com');
-  const [code, setCode] = useState('IMARA-2026');
-  const [password, setPassword] = useState('amina123');
+  const [memberNumber, setMemberNumber] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -24,7 +23,7 @@ export default function SignUpScreen({ navigation, onActivated }: Props) {
     setError('');
     setLoading(true);
     try {
-      const member = await activateAccount(memberNumber, email, code, password);
+      const member = await activateAccount(memberNumber, email, password);
       onActivated(member);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not create your account.');
@@ -36,7 +35,7 @@ export default function SignUpScreen({ navigation, onActivated }: Props) {
     <Screen header={<AppHeader logo />} footer={<AuthFooter />}>
       <View style={{ gap: 6 }}>
         <Text style={styles.display}>Create your account</Text>
-        <Text style={styles.body}>Use your SACCO invitation to activate your member account.</Text>
+        <Text style={styles.body}>Use the member number and email your SACCO registered for you. We will email you a link to confirm it.</Text>
       </View>
 
       <View style={{ gap: 16 }}>
@@ -49,7 +48,6 @@ export default function SignUpScreen({ navigation, onActivated }: Props) {
           keyboardType="email-address"
           placeholder="you@example.com"
         />
-        <Field label="Invitation code" value={code} onChangeText={setCode} autoCapitalize="characters" placeholder="IMARA-0000" />
         <Field
           label="Create password · 8+ characters"
           value={password}
@@ -65,7 +63,7 @@ export default function SignUpScreen({ navigation, onActivated }: Props) {
         <Pressable onPress={() => navigation.goBack()}>
           <Text style={styles.link}>Already a member? Sign in</Text>
         </Pressable>
-        <Text style={styles.small}>No invitation yet? Contact your SACCO administrator.</Text>
+        <Text style={styles.small}>Not registered yet? Ask your SACCO to add you with your email.</Text>
       </View>
     </Screen>
   );

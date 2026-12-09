@@ -95,6 +95,11 @@ function createFakeFirestore() {
         }
         write(collection, id, data, false);
       },
+      async delete() {
+        await tick();
+        table(collection).delete(id);
+        version += 1;
+      },
     };
     return ref;
   }

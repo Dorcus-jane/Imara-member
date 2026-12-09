@@ -15,8 +15,8 @@ type Props = {
 
 export default function SignInScreen({ onSignIn, navigation }: Props) {
   // Pre-filled with the demo member shown in the design.
-  const [email, setEmail] = useState('amina@example.com');
-  const [password, setPassword] = useState('amina123');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -85,9 +85,15 @@ export default function SignInScreen({ onSignIn, navigation }: Props) {
       <Pressable onPress={() => navigation.navigate('SignUp')}>
         <SoftBox>
           <Text style={styles.helpTitle}>New to Imara? Sign up  →</Text>
-          <Text style={styles.helpBody}>Have a SACCO invitation? Activate your member account to get started.</Text>
+          <Text style={styles.helpBody}>Registered by your SACCO? Activate your member account to get started.</Text>
         </SoftBox>
       </Pressable>
+
+      {__DEV__ ? (
+        <Pressable onPress={() => navigation.navigate('UssdTester')}>
+          <Text style={[styles.link, { textAlign: 'center' }]}>Developer: test USSD  →</Text>
+        </Pressable>
+      ) : null}
     </Screen>
   );
 }

@@ -18,7 +18,10 @@ if (!keyLine) {
 
 const PROJECT = "demo-imara";
 const KEY = keyLine.split("=").slice(1).join("=").trim();
-const FN = `http://127.0.0.1:5001/${PROJECT}/us-central1/ussdWebhook`;
+// --standalone: test standalone.js (the free-hosting version) instead of
+// the Firebase function, started as its own server like on Vercel.
+const STANDALONE = process.argv.includes("--standalone");
+let FN = `http://127.0.0.1:5001/${PROJECT}/us-central1/ussdWebhook`;
 const FS = `http://${process.env.FIRESTORE_EMULATOR_HOST}`;
 const PHONE = "+256712345678";
 
@@ -73,6 +76,28 @@ async function clientWrite(uid, docPath, fields) {
   });
   return response.status;
 }
+// Writes the way the web SDK does: fields, an optional update mask (only
+// those fields change) and fields set to the server's request time.
+async function clientCommit(uid, docPath, fields,
+    {mask = null, serverTimes = []} = {}) {
+  const name = `projects/${PROJECT}/databases/(default)/documents/${docPath}`;
+  const write = {update: {name, fields: Object.fromEntries(
+      Object.entries(fields).map(([k, v]) => [k, typeof v === "number" ?
+        {integerValue: String(v)} : {stringValue: v}]))}};
+  if (mask) write.updateMask = {fieldPaths: mask};
+  if (serverTimes.length) {
+    write.updateTransforms = serverTimes.map((fieldPath) =>
+      ({fieldPath, setToServerValue: "REQUEST_TIME"}));
+  }
+  const response = await fetch(`${FS}/v1/projects/${PROJECT}/databases/` +
+    "(default)/documents:commit", {
+    method: "POST",
+    headers: {"authorization": `Bearer ${unsignedToken(uid)}`,
+      "content-type": "application/json"},
+    body: JSON.stringify({writes: [write]}),
+  });
+  return response.status;
+}
 async function clientRead(uid, docPath) {
   const response = await fetch(`${FS}/v1/projects/${PROJECT}/databases/` +
     `(default)/documents/${docPath}`,
@@ -80,7 +105,44 @@ async function clientRead(uid, docPath) {
   return response.status;
 }
 
+async function clientQuery(uid, collectionId, field, value) {
+  const response = await fetch(`${FS}/v1/projects/${PROJECT}/databases/` +
+    "(default)/documents:runQuery", {
+    method: "POST",
+    headers: {"authorization": `Bearer ${unsignedToken(uid)}`,
+      "content-type": "application/json"},
+    body: JSON.stringify({structuredQuery: {from: [{collectionId}],
+      where: {fieldFilter: {field: {fieldPath: field}, op: "EQUAL",
+        value: {stringValue: value}}}}}),
+  });
+  return response.status;
+}
+
+async function startStandalone() {
+  const {spawn} = require("node:child_process");
+  const port = 5070;
+  const env = {...process.env, PORT: String(port), GCLOUD_PROJECT: PROJECT,
+    USSD_WEBHOOK_SECRET: KEY};
+  delete env.USSD_MOMO_API_URL;
+  const child = spawn(process.execPath,
+      [path.join(__dirname, "../standalone.js")],
+      {env, stdio: ["ignore", "pipe", "inherit"]});
+  process.on("exit", () => child.kill());
+  await new Promise((resolve, reject) => {
+    child.stdout.on("data", (data) => {
+      if (String(data).includes("listening")) resolve();
+    });
+    child.on("exit", (code) =>
+      reject(new Error(`standalone.js exited with code ${code}`)));
+  });
+  return `http://127.0.0.1:${port}/api/ussd`;
+}
+
 (async () => {
+  if (STANDALONE) {
+    FN = await startStandalone();
+    console.log(`Testing standalone.js at ${FN}`);
+  }
   await db.doc("admins/admin1").set({});
   await db.doc("members/m1").set({name: "Grace Nakato", memberNo: "IM-001",
     phone: PHONE, email: "grace@example.com", loanLimit: 500000});
@@ -147,14 +209,33 @@ async function clientRead(uid, docPath) {
   await check("second request while pending is refused", async () => {
     assert.match(await send("3"), /awaiting approval/);
   });
-  await check("deposit without gateway is marked failed", async () => {
-    assert.match(await send("2*50000*1*5678"),
-        /could not send a Mobile Money prompt/);
+  await check("deposit is reported for the SACCO to confirm", async () => {
+    assert.match(await send("2*50000*MP555001*1*5678"), /sent to the SACCO/);
+    assert.match(await send("2*50000*mp555001*1*5678"), /already reported/);
     const deposits = await db.collection("deposits")
         .where("source", "==", "USSD").get();
     assert.equal(deposits.size, 1);
-    assert.equal(deposits.docs[0].data().paymentStatus, "failed");
+    assert.equal(deposits.docs[0].data().paymentStatus, "reported");
+    assert.equal(deposits.docs[0].data().reference, "MP555001");
+    assert.equal(deposits.docs[0].data().status, "pending");
   });
+
+  await check("loan repayment is reported for the SACCO to confirm",
+      async () => {
+        await db.doc("loans/active1").set({memberId: "m1", userId: "u1",
+          status: "active", amount: 100000, totalPayable: 110000,
+          outstandingBalance: 110000, schedule: [],
+          approvedAt: admin.firestore.FieldValue.serverTimestamp(),
+          createdAt: admin.firestore.FieldValue.serverTimestamp()});
+        assert.match(await send("6*20000*MP600001*1*5678"),
+            /sent to the SACCO/);
+        assert.match(await send("6*20000*MP555001*1*5678"),
+            /already reported/);
+        const reports = await db.collection("repaymentReports").get();
+        assert.equal(reports.size, 1);
+        assert.equal(reports.docs[0].data().loanId, "active1");
+        assert.equal(reports.docs[0].data().status, "pending");
+      });
 
   console.log("Firestore security rules");
   await check("admin cannot save a member phone with spaces", async () => {
@@ -175,6 +256,88 @@ async function clientRead(uid, docPath) {
   await check("nobody can read ussdPins from an app", async () => {
     assert.equal(await clientRead("admin1", "ussdPins/m1"), 403);
     assert.equal(await clientRead("u1", "ussdPins/m1"), 403);
+  });
+
+  await check("admin cannot save a negative loan limit", async () => {
+    assert.equal(await clientWrite("admin1", "members/m8", {name: "D",
+      memberNo: "IM-8", phone: "+256701234569", email: "d@x.ug",
+      loanLimit: -5}), 403);
+  });
+  await check("only an admin can confirm a repayment report, once",
+      async () => {
+        const report = (await db.collection("repaymentReports").get()).docs[0];
+        const path = `repaymentReports/${report.id}`;
+        const confirm = (uid) => clientCommit(uid, path,
+            {status: "confirmed", reviewedBy: uid, repaymentId: "r1"},
+            {mask: ["status", "reviewedBy", "repaymentId"],
+              serverTimes: ["reviewedAt"]});
+        assert.equal(await clientCommit("admin1", path, {amount: 1},
+            {mask: ["amount"]}), 403);
+        assert.equal(await confirm("u1"), 403);
+        assert.equal(await confirm("admin1"), 200);
+        assert.equal(await confirm("admin1"), 403);
+      });
+  await check("admin PIN reset cannot write or read a PIN hash", async () => {
+    const reset = (uid, extra = {}) => clientCommit(uid, "ussdPins/m1",
+        {resetBy: uid, ...extra}, {serverTimes: ["resetAt"]});
+    assert.equal(await reset("u1"), 403);
+    assert.equal(await reset("admin1", {pinHash: "scrypt$x$y"}), 403);
+    assert.equal(await clientCommit("admin1", "ussdPins/nobody",
+        {resetBy: "admin1"}, {serverTimes: ["resetAt"]}), 403);
+    assert.equal(await reset("admin1"), 200);
+    assert.equal(await clientRead("admin1", "ussdPins/m1"), 403);
+  });
+  await check("after the reset the member sets a new PIN", async () => {
+    assert.match(await send(""), /Your PIN was reset by the SACCO/);
+    assert.match(await send("1357*1357"), /Your USSD PIN is set/);
+    assert.match(await send("1*5678"), /Incorrect PIN/);
+    assert.match(await send("1*1357"), /Savings/);
+  });
+  await check("apps cannot read or write the SMS log", async () => {
+    assert.equal(await clientWrite("admin1", "smsLog/x", {status: "sent"}),
+        403);
+  });
+
+  console.log("Member app (rules)");
+  await check("a member reads their own records, even older ones",
+      async () => {
+        // d1 was recorded before u1 had the app, so it has userId null.
+        assert.equal(await clientQuery("u1", "deposits", "memberId", "m1"),
+            200);
+        assert.equal(await clientQuery("u1", "loans", "memberId", "m1"), 200);
+        assert.equal(await clientQuery("u1", "repayments", "memberId", "m1"),
+            200);
+      });
+  await check("but never another member's", async () => {
+    assert.equal(await clientQuery("u1", "deposits", "memberId", "m6"), 403);
+    assert.equal(await clientQuery("stranger", "deposits", "memberId", "m1"),
+        403);
+  });
+  await check("activation links a login to the member with that email",
+      async () => {
+        await db.doc("members/m9").set({name: "Joy", memberNo: "IM-9",
+          phone: "+256701111999", email: "joy@example.com",
+          loanLimit: 300000});
+        assert.equal(await clientQuery("joy", "members", "email",
+            "joy@example.com"), 200);
+        assert.equal(await clientQuery("joy", "members", "email",
+            "grace@example.com"), 403);
+        const link = {memberId: "m9", memberNo: "IM-9", name: "Joy",
+          email: "joy@example.com", phone: "+256701111999", createdAt: "x"};
+        assert.equal(await clientWrite("joy", "users/joy",
+            {...link, memberNo: "IM-1"}), 403);
+        assert.equal(await clientWrite("joy", "users/joy", link), 200);
+        assert.equal(await clientQuery("joy", "deposits", "memberId", "m9"),
+            200);
+      });
+  await check("members apply for loans within their limit only", async () => {
+    const loan = (id, amount) => clientWrite("joy", `loans/${id}`, {
+      userId: "joy", memberId: "m9", memberName: "Joy", memberNo: "IM-9",
+      amount, annualRate: 12, termMonths: 6, purpose: "Stock",
+      guarantorName: "", guarantorPhone: "", status: "pending",
+      createdAt: "x", createdBy: "joy"});
+    assert.equal(await loan("big", 900000), 403);
+    assert.equal(await loan("ok", 200000), 200);
   });
 
   console.log(`\nE2E PASSED: ${passed} checks`);

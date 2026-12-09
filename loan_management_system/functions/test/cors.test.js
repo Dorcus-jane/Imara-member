@@ -24,7 +24,7 @@ before(async () => {
   };
   let ussdWebhook;
   try {
-    ({ussdWebhook} = require("../ussd"));
+    ({ussdWebhook} = require("../index"));
   } finally {
     Module._load = originalLoad;
   }

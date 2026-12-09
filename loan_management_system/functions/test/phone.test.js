@@ -12,8 +12,7 @@ function loadFunctionsNormalizer() {
   const stub = {
     "firebase-admin/app": {getApps: () => [{}]},
     "firebase-admin/firestore": {getFirestore: () => ({})},
-    "firebase-functions/v2/https": {onRequest: () => () => {}},
-    "firebase-functions": {logger: {}},
+    "firebase-functions/logger": {},
     "firebase-functions/params": {defineSecret: () => ({value: () => ""})},
   };
   Module._load = function(request, ...rest) {

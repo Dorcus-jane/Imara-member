@@ -1,6 +1,6 @@
 // Turns any way of writing a Ugandan number into +2567XXXXXXXX (or '' if it
 // is not a valid number). The USSD service looks members up by this format.
-// Keep in sync with normalizePhone in functions/ussd.js:
+// Keep in sync with normalizePhone in functions/phone.js:
 // functions/test/phone.test.js checks that both give the same answers.
 export function normalizePhone(phoneNumber) {
   const raw = String(phoneNumber || '').trim()
